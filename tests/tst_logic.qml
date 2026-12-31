@@ -28,6 +28,20 @@ TestCase {
         verify(tsTomorrow > tsSameDay)
         compare(Logic.nextTimeSec("25:99", now), 0)
         compare(Logic.nextTimeSec("not-a-time", now), 0)
+
+        const mins = text => (Logic.nextTimeSec(text, now) - now / 1000) / 60
+        compare(mins("30m"), 30)
+        compare(mins("30 min"), 30)
+        compare(mins("45"), 45)
+        compare(mins("2h"), 120)
+        compare(mins(" 2 H "), 120)
+        compare(mins("1h30m"), 90)
+        compare(mins("1h 30"), 90)
+        compare(mins("1.5h"), 90)
+        compare(mins("1,5h"), 90)
+        for (const bad of ["", "0", "0m", "h", "m", "-5", "2d", "200h", "2h;ls"]) {
+            compare(Logic.nextTimeSec(bad, now), 0, bad)
+        }
     }
 
     function test_filter_and_sort_apps() {
@@ -193,5 +207,55 @@ TestCase {
         // Selecting all 5 normalizes back to Whole session ([])
         let r6 = Logic.updateSegmentSelection([0], 0, 4, false, true, false, 5)
         compare(r6.selected, [])
+    }
+
+    function test_focus_and_ignore_for_one_session() {
+        const rules = { pinned: ["app:mail"], focused: ["app:game"], ignored: ["app:noisy"] }
+        const session = { session_focused: ["app:editor", "app:noisy"], session_ignored: ["app:rustc", "app:game"] }
+        const st = id => Logic.ruleState(id, rules, session)
+        verify(st("app:editor").focused && !st("app:editor").focusedAlways)
+        verify(st("app:rustc").ignored && !st("app:rustc").ignoredAlways)
+        // Ignore wins over Focus, whichever of them is permanent.
+        verify(st("app:game").ignored && !st("app:game").focused)
+        verify(st("app:noisy").ignoredAlways && !st("app:noisy").focused)
+        // Without a session only the permanent rules are left.
+        verify(!Logic.ruleState("app:rustc", rules, null).ignored)
+        verify(Logic.ruleState("app:game", rules, null).focused)
+
+        const apps = ["mail", "editor", "rustc", "game", "noisy", "calm"].map(n => ({ id: "app:" + n, name: n, kind: "app" }))
+        apps.push({ id: "app:dbus", name: "dbus", kind: "system" })
+        const names = (filter, all) => Logic.filterAndSortApps(apps, rules, filter, 0, all, session).map(a => a.name).join()
+        compare(names(1, false), "editor,mail,calm,dbus")
+        compare(names(3, false), "editor")
+        compare(Logic.hiddenCount(apps, rules, session), 3)
+        compare(Logic.hiddenCount(apps, rules, { session_ignored: ["group:system", "app:gone"] }), 2)
+        const spikes = [{ app_id: "app:rustc", app_kind: "app" }, { app_id: "app:mail", app_kind: "app" }]
+        compare(Logic.filterSpikes(spikes, rules, session).length, 1)
+        compare(Logic.filterSpikes(spikes, rules, null).length, 2)
+    }
+
+    function test_clicks_on_focus_and_ignore() {
+        compare(Logic.nextRule(false, false, false), "session")
+        compare(Logic.nextRule(true, false, false), "off")
+        compare(Logic.nextRule(true, true, false), "off")
+        compare(Logic.nextRule(false, false, true), "always")
+        compare(Logic.nextRule(true, false, true), "always")
+        compare(Logic.nextRule(true, true, true), "off")
+
+        compare(Logic.ruleCommands("ignore", "session").join(), "session-ignore")
+        compare(Logic.ruleCommands("ignore", "off").join(), "unignore,session-unignore")
+
+        const undo = (rule, how, before) => Logic.undoCommands({ rule: rule, how: how, before: before }).join()
+        compare(undo("ignore", "session", { pinned: true }), "unignore,session-unignore")
+        compare(undo("ignore", "always", { pinned: true, focused: true, focusedAlways: true }),
+            "unignore,session-unignore,pin,focus")
+        compare(undo("ignore", "session", { focused: true }), "unignore,session-unignore,session-focus")
+        compare(undo("focus", "always", { focused: true }), "unfocus,session-unfocus,unpin,session-focus")
+        compare(undo("focus", "always", { pinned: true }), "unfocus,session-unfocus,pin")
+
+        verify(Logic.focusTip({}, 500, 2000).indexOf("every 0.5 s instead of 2 s") > 0)
+        verify(Logic.focusTip({ focused: true, focusedAlways: true }, 500, 2000).indexOf("Apps & Rules") > 0)
+        compare(Logic.ruleMessage({ rule: "ignore", how: "session", name: "Rustc" }), "Rustc is hidden for this session.")
+        compare(Logic.ruleMessage(null), "")
     }
 }

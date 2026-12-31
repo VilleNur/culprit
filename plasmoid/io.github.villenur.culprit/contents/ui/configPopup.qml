@@ -12,8 +12,6 @@ KCM.SimpleKCM {
     property alias cfg_maxRows: opt_maxRows.value
     property alias cfg_spikeViewMode: opt_spikeViewMode.currentIndex
     property alias cfg_maxSpikeRows: opt_maxSpikeRows.value
-    property alias cfg_shortStep: opt_shortStep.value
-    property alias cfg_longStep: opt_longStep.value
     property alias cfg_showBatteryRow: opt_showBatteryRow.checked
 
     Kirigami.FormLayout {
@@ -38,7 +36,7 @@ KCM.SimpleKCM {
         C.ComboBox {
             id: opt_defaultFilter
             Kirigami.FormData.label: "Default filter"
-            model: ["Apps & plugins (default)", "All (including system)", "Pinned", "Focused", "OpenDeck plugins", "System only"]
+            model: ["Grouped (default)", "Individual (all flat)", "Pinned", "Focused", "OpenDeck plugins", "System only"]
         }
         C.ComboBox {
             id: opt_defaultSort
@@ -66,20 +64,6 @@ KCM.SimpleKCM {
             to: 15
         }
         Item { Kirigami.FormData.isSection: true }
-        C.SpinBox {
-            id: opt_shortStep
-            Kirigami.FormData.label: "Short button (minutes)"
-            from: 5
-            to: 120
-            stepSize: 5
-        }
-        C.SpinBox {
-            id: opt_longStep
-            Kirigami.FormData.label: "Long button (minutes)"
-            from: 15
-            to: 480
-            stepSize: 15
-        }
         C.CheckBox {
             id: opt_showBatteryRow
             visible: Backend.hasBattery
@@ -88,7 +72,7 @@ KCM.SimpleKCM {
         }
         Item { Kirigami.FormData.isSection: true }
         Hint {
-            text: "Click any app in the pop-up to see its full stats, top threads, open files, and GPU engines."
+            text: "Click an app in the pop-up to see all its numbers. Focus and Ignore last for the current session; Ctrl+click keeps them for good. Pin always stays."
         }
     }
 }

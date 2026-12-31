@@ -1,10 +1,12 @@
 //! Reads /proc and /sys telemetry with zero external dependencies and injectable SysRoot for tests.
 //!
-//! Performance-tuned (< 3% of one core):
-//! - Reads fast VmRSS from `/proc/<pid>/status` on normal ticks; refreshes PSS (`smaps_rollup`)
-//!   only periodically (every ~60 s) or for focused apps.
-//! - Caches which processes have DRM file descriptors (`drm_pids`) and only probes all PIDs'
-//!   `fdinfo` on first sight + every ~30 s, cutting fdinfo overhead by ~95%.
+//! Keeping the cost low:
+//! - Reads fast VmRSS from `/proc/<pid>/status` on every tick. The exact share (PSS, `smaps_rollup`)
+//!   is slow, so each process gets it on first sight, 5 s later and then every 60 s (5 s with Focus).
+//!   In between it is scaled with VmRSS.
+//! - Remembers which open files of a process are graphics clients and reads only those. All open
+//!   files are checked on first sight, 5 s later and then every 30 s.
+//! - The timers are kept per process, so a tick that skips a process never uses up its turn.
 //! - Supports AMD (`amdgpu`), Intel `i915` (`drm-engine-*`), and Intel `xe` (`drm-cycles-*` /
 //!   `drm-total-cycles-*` + `drm-engine-capacity-*`), plus shared graphics memory (`drm-resident-gtt`)
 //!   for integrated GPUs.
@@ -12,7 +14,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use crate::desktop::{
     DesktopCatalog, ResolvedApp, extract_wine_exe, is_generic_interpreter, is_helper_comm,
@@ -47,16 +48,23 @@ pub struct XeEngineCounter {
     pub capacity: u32,
 }
 
+/// Counters of one graphics client (one opened GPU connection of a process).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DrmUsage {
-    /// True if at least one DRM fdinfo file was found for this process.
-    pub has_drm: bool,
+pub struct DrmClient {
     /// AMD `amdgpu` and Intel `i915` nanosecond counters.
     pub gfx_ns: u64,
     /// Combined video decode + encode nanoseconds (RX 7000 reports decode under enc/unified).
     pub video_ns: u64,
     /// Intel `xe` cycle counters keyed by engine name (`rcs`, `ccs`, `vcs`, `vecs`, `bcs`).
     pub xe_engines: BTreeMap<String, XeEngineCounter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrmUsage {
+    /// True when all open files were checked now, false when only the known clients were read.
+    pub full_look: bool,
+    /// Graphics clients by `<device>/<client id>`.
+    pub clients: BTreeMap<String, DrmClient>,
     /// Dedicated VRAM (0 on integrated GPUs).
     pub vram_bytes: u64,
     /// Shared graphics memory (GTT / system-backed DRM memory on iGPUs).
@@ -71,8 +79,11 @@ pub struct ProcSample {
     pub cpu_ticks: u64,
     pub rss_bytes: u64,
     pub wakeups: u64,
-    pub io_read_bytes: u64,
-    pub io_write_bytes: u64,
+    /// True when `wakeups` covers all threads (Focus), false for the main thread only.
+    /// The two can't be compared with each other.
+    pub wakeups_all_threads: bool,
+    /// Bytes (read, written), or None when they couldn't be read.
+    pub io: Option<(u64, u64)>,
     /// None when DRM was not probed on this tick (prevents false zeroing / spikes).
     pub drm: Option<DrmUsage>,
     pub fd_count: Option<u32>,
@@ -106,36 +117,116 @@ struct CachedProcIdentity {
     comm: String,
 }
 
+/// Seconds between slow readings of one process.
+const SETTLE_SECS: f64 = 5.0;
+const PSS_SECS: f64 = 60.0;
+const PSS_FOCUS_SECS: f64 = 5.0;
+const DRM_LOOK_SECS: f64 = 30.0;
+
+/// When a slow reading was last done for a process: on first sight, once more when the
+/// process has settled, then at a fixed interval.
+#[derive(Clone, Copy, Debug)]
+struct SlowTimer {
+    last: f64,
+    settled: bool,
+}
+
+impl SlowTimer {
+    fn is_due(timer: Option<&Self>, now: f64, every: f64) -> bool {
+        timer.is_none_or(|t| {
+            let wait = if t.settled {
+                every
+            } else {
+                every.min(SETTLE_SECS)
+            };
+            now - t.last >= wait
+        })
+    }
+
+    fn next(timer: Option<&Self>, now: f64) -> Self {
+        Self {
+            last: now,
+            settled: timer.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PssState {
+    timer: SlowTimer,
+    /// (PSS, VmRSS) measured together, or None when the process doesn't allow reading it.
+    reading: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
+struct DrmState {
+    timer: SlowTimer,
+    /// One open file (its number) per graphics client: (file, client key).
+    files: Vec<(String, String)>,
+}
+
 pub struct SensorReader {
     root: SysRoot,
     opendeck: OpenDeckCatalog,
     desktop: DesktopCatalog,
     id_cache: HashMap<ProcKey, CachedProcIdentity>,
-    /// Cached PSS bytes (refreshed every ~30 s or on focused apps so smaps_rollup stays < 1% CPU).
-    pss_cache: HashMap<ProcKey, u64>,
-    /// Processes known to hold at least one DRM fd (probed every tick; full discovery every ~20 s).
-    drm_pids: HashSet<ProcKey>,
-    drm_probed: HashSet<ProcKey>,
-    last_pss_refresh: Instant,
-    last_drm_discovery: Instant,
+    pss: HashMap<ProcKey, PssState>,
+    drm: HashMap<ProcKey, DrmState>,
     pub clock_ticks_per_sec: f64,
 }
 
 impl SensorReader {
     pub fn new(root: SysRoot, opendeck: OpenDeckCatalog, desktop: DesktopCatalog) -> Self {
-        let old = Instant::now() - Duration::from_secs(120);
         Self {
             root,
             opendeck,
             desktop,
             id_cache: HashMap::new(),
-            pss_cache: HashMap::new(),
-            drm_pids: HashSet::new(),
-            drm_probed: HashSet::new(),
-            last_pss_refresh: old,
-            last_drm_discovery: old,
+            pss: HashMap::new(),
+            drm: HashMap::new(),
             clock_ticks_per_sec: clk_tck(),
         }
+    }
+
+    /// Memory of a process: its exact share when known, otherwise VmRSS.
+    fn memory_bytes(
+        &mut self,
+        key: ProcKey,
+        pdir: &Path,
+        rss: u64,
+        now: f64,
+        focused: bool,
+    ) -> u64 {
+        // Kernel threads and tiny helpers aren't worth the slow reading.
+        if rss < 1024 * 1024 {
+            return rss;
+        }
+        let every = if focused { PSS_FOCUS_SECS } else { PSS_SECS };
+        let old = self.pss.get(&key);
+        if SlowTimer::is_due(old.map(|p| &p.timer), now, every) {
+            let timer = SlowTimer::next(old.map(|p| &p.timer), now);
+            let reading = read_proc_pss(&pdir.join("smaps_rollup")).map(|pss| (pss, rss));
+            self.pss.insert(key, PssState { timer, reading });
+        }
+        match self.pss.get(&key).and_then(|p| p.reading) {
+            Some((pss, at_rss)) => (pss as f64 * rss as f64 / at_rss.max(1) as f64) as u64,
+            None => rss,
+        }
+    }
+
+    /// Graphics counters of a process. Reads only its known clients between full looks.
+    fn drm_usage(&mut self, key: ProcKey, fdinfo: &Path, now: f64) -> DrmUsage {
+        let old = self.drm.get(&key);
+        if let Some(st) = old
+            && !SlowTimer::is_due(Some(&st.timer), now, DRM_LOOK_SECS)
+            && let Some(usage) = read_known_drm(fdinfo, &st.files)
+        {
+            return usage;
+        }
+        let timer = SlowTimer::next(old.map(|d| &d.timer), now);
+        let (usage, files) = read_proc_drm(fdinfo);
+        self.drm.insert(key, DrmState { timer, files });
+        usage
     }
 
     pub fn reload_opendeck(&mut self) {
@@ -211,7 +302,7 @@ impl SensorReader {
     /// Capture a system snapshot.
     /// - `focused_ids`: app IDs receiving faster & deeper reads (all-thread context switches, threads, FD counts, PSS).
     /// - `only_focused`: when true AND `focused_ids` is non-empty, skips reading metrics for non-focused apps.
-    /// - `read_drm`: whether to sample DRM fdinfo for known GPU clients on this tick.
+    /// - `read_drm`: whether to read graphics use on this tick (always read for focused apps).
     pub fn snapshot(
         &mut self,
         focused_ids: &HashSet<String>,
@@ -221,16 +312,6 @@ impl SensorReader {
         let boottime_secs = self.read_boottime();
         let (cpu_total_ticks, cpu_cores) = read_cpu_stat(&self.root.proc.join("stat"));
         let battery = self.read_battery();
-
-        let do_pss_sweep = self.last_pss_refresh.elapsed() >= Duration::from_secs(60);
-        if do_pss_sweep {
-            self.last_pss_refresh = Instant::now();
-        }
-        let do_drm_discovery =
-            read_drm && self.last_drm_discovery.elapsed() >= Duration::from_secs(30);
-        if do_drm_discovery {
-            self.last_drm_discovery = Instant::now();
-        }
 
         let mut procs = HashMap::new();
         let mut live_keys = HashSet::new();
@@ -293,6 +374,10 @@ impl SensorReader {
                     cl.as_str(),
                     "wine64-preloader" | "wine-preloader" | "wineserver"
                 ) || cl.ends_with(".exe")
+                    // The kernel cuts names to 15 letters, so a long one has lost its `.exe`.
+                    || (cl.len() >= 15 && read_cmdline(&pdir.join("cmdline"))
+                        .first()
+                        .is_some_and(|a| a.to_lowercase().ends_with(".exe")))
                 {
                     let cmd = read_cmdline(&pdir.join("cmdline"));
                     if let Some(exe_stem) = extract_wine_exe(&cmd) {
@@ -408,54 +493,18 @@ impl SensorReader {
             }
 
             let (rss_bytes, main_switches) = read_proc_status(&rp.pdir.join("status"));
-            // Performance (blocker #2): read smaps_rollup (PSS) only for focused apps or every ~30 s sweep
-            // (and only for user processes with non-trivial RSS >= 1 MiB).
-            let mem_bytes = if is_focused || (do_pss_sweep && rss_bytes >= 1024 * 1024) {
-                if let Some(pss) = read_proc_pss(&rp.pdir.join("smaps_rollup")) {
-                    self.pss_cache.insert(rp.key, pss);
-                    pss
-                } else {
-                    rss_bytes
-                }
-            } else {
-                self.pss_cache.get(&rp.key).copied().unwrap_or(rss_bytes)
-            };
+            let mem_bytes =
+                self.memory_bytes(rp.key, &rp.pdir, rss_bytes, boottime_secs, is_focused);
 
-            // Context switches (bug #12): main thread normally; sum all threads when focused!
-            let wakeups = if is_focused {
-                read_all_thread_switches(&rp.pdir.join("task")).unwrap_or(main_switches)
-            } else {
-                main_switches
-            };
-
-            let (io_read_bytes, io_write_bytes) = if is_focused || !only_focused {
-                read_proc_io(&rp.pdir.join("io"))
-            } else {
-                (0, 0)
-            };
-
-            // DRM fdinfo (blocker #2 & bug #13): only probe known DRM processes, focused apps,
-            // newly seen processes, or during periodic 20 s discovery.
-            let should_probe_drm = if !read_drm && !is_focused {
-                false
-            } else {
-                is_focused
-                    || self.drm_pids.contains(&rp.key)
-                    || do_drm_discovery
-                    || !self.drm_probed.contains(&rp.key)
-            };
-            let drm = if should_probe_drm {
-                let d = read_proc_drm(&rp.pdir.join("fdinfo"));
-                self.drm_probed.insert(rp.key);
-                if d.has_drm {
-                    self.drm_pids.insert(rp.key);
-                } else {
-                    self.drm_pids.remove(&rp.key);
-                }
-                Some(d)
+            // Context switches: main thread normally, all threads with Focus.
+            let all_switches = if is_focused {
+                read_all_thread_switches(&rp.pdir.join("task"))
             } else {
                 None
             };
+            let io = read_proc_io(&rp.pdir.join("io"));
+            let drm = (read_drm || is_focused)
+                .then(|| self.drm_usage(rp.key, &rp.pdir.join("fdinfo"), boottime_secs));
 
             let fd_count = if is_focused {
                 fs::read_dir(rp.pdir.join("fd"))
@@ -478,9 +527,9 @@ impl SensorReader {
                     app,
                     cpu_ticks: rp.cpu_ticks,
                     rss_bytes: mem_bytes,
-                    wakeups,
-                    io_read_bytes,
-                    io_write_bytes,
+                    wakeups: all_switches.unwrap_or(main_switches),
+                    wakeups_all_threads: all_switches.is_some(),
+                    io,
                     drm,
                     fd_count,
                     threads,
@@ -490,9 +539,8 @@ impl SensorReader {
 
         // Prune exited processes from caches.
         self.id_cache.retain(|k, _| live_keys.contains(k));
-        self.pss_cache.retain(|k, _| live_keys.contains(k));
-        self.drm_pids.retain(|k| live_keys.contains(k));
-        self.drm_probed.retain(|k| live_keys.contains(k));
+        self.pss.retain(|k, _| live_keys.contains(k));
+        self.drm.retain(|k, _| live_keys.contains(k));
 
         SystemSnapshot {
             boottime_secs,
@@ -631,10 +679,8 @@ fn read_proc_pss(path: &Path) -> Option<u64> {
     None
 }
 
-fn read_proc_io(path: &Path) -> (u64, u64) {
-    let Some(s) = read_to_string(path) else {
-        return (0, 0);
-    };
+fn read_proc_io(path: &Path) -> Option<(u64, u64)> {
+    let s = read_to_string(path)?;
     let mut r = 0u64;
     let mut w = 0u64;
     for line in s.lines() {
@@ -644,7 +690,7 @@ fn read_proc_io(path: &Path) -> (u64, u64) {
             w = rest.trim().parse().unwrap_or(0);
         }
     }
-    (r, w)
+    Some((r, w))
 }
 
 fn read_proc_threads(task_dir: &Path) -> Vec<(u32, String, u64)> {
@@ -673,110 +719,149 @@ fn read_proc_threads(task_dir: &Path) -> Vec<(u32, String, u64)> {
 /// - AMD `amdgpu` & Intel `i915`: `drm-engine-*` in ns/us/ms/s
 /// - Intel `xe`: `drm-cycles-<rcs|ccs|vcs|vecs|bcs>` + `drm-total-cycles-<same>` + optional `drm-engine-capacity-<same>`
 /// - Memory: dedicated VRAM (`drm-memory-vram`, `drm-resident-vram*`) + shared graphics memory (`drm-resident-gtt`, `drm-memory-gtt`, `drm-resident-system`)
-pub fn read_proc_drm(fdinfo_dir: &Path) -> DrmUsage {
-    let Ok(rd) = fs::read_dir(fdinfo_dir) else {
-        return DrmUsage::default();
+///
+/// Returns the usage and one open file per client, for `read_known_drm`.
+pub fn read_proc_drm(fdinfo_dir: &Path) -> (DrmUsage, Vec<(String, String)>) {
+    let mut out = DrmUsage {
+        full_look: true,
+        ..Default::default()
     };
-    let mut seen_clients: HashSet<(String, String)> = HashSet::new();
-    let mut out = DrmUsage::default();
-
+    let mut files = Vec::new();
+    let Ok(rd) = fs::read_dir(fdinfo_dir) else {
+        return (out, files);
+    };
     for entry in rd.flatten() {
         let Ok(text) = fs::read_to_string(entry.path()) else {
             continue;
         };
-        if !text.contains("drm-driver:") {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if let Some(c) = parse_drm_fdinfo(&text, &file)
+            && !out.clients.contains_key(&c.key)
+        {
+            files.push((file, c.key.clone()));
+            out.add(c);
+        }
+    }
+    (out, files)
+}
+
+/// Read only the open files known to be graphics clients. None when one of them is closed or now
+/// belongs to something else: then all open files have to be checked again.
+fn read_known_drm(fdinfo_dir: &Path, files: &[(String, String)]) -> Option<DrmUsage> {
+    let mut out = DrmUsage::default();
+    for (file, key) in files {
+        let text = fs::read_to_string(fdinfo_dir.join(file)).ok()?;
+        let c = parse_drm_fdinfo(&text, file).filter(|c| c.key == *key)?;
+        out.add(c);
+    }
+    Some(out)
+}
+
+struct ParsedDrm {
+    key: String,
+    client: DrmClient,
+    vram: u64,
+    gtt: u64,
+}
+
+impl DrmUsage {
+    fn add(&mut self, c: ParsedDrm) {
+        self.vram_bytes += c.vram;
+        self.gtt_bytes += c.gtt;
+        self.clients.insert(c.key, c.client);
+    }
+}
+
+fn parse_drm_fdinfo(text: &str, file: &str) -> Option<ParsedDrm> {
+    if !text.contains("drm-driver:") {
+        return None;
+    }
+    let mut pdev = "";
+    let mut client_id = "";
+    let mut client = DrmClient::default();
+    let mut vram = 0u64;
+    let mut gtt = 0u64;
+
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        let number = || v.split_whitespace().next()?.parse::<u64>().ok();
+        if let Some(eng) = k.strip_prefix("drm-cycles-") {
+            if let Some(n) = number() {
+                client.xe_engine(eng).cycles += n;
+            }
             continue;
         }
-        out.has_drm = true;
-        let mut pdev = String::new();
-        let mut client_id = String::new();
-        let mut gfx_ns = 0u64;
-        let mut video_ns = 0u64;
-        let mut vram = 0u64;
-        let mut gtt = 0u64;
-        let mut xe_cycles: BTreeMap<String, u64> = BTreeMap::new();
-        let mut xe_total: BTreeMap<String, u64> = BTreeMap::new();
-        let mut xe_cap: BTreeMap<String, u32> = BTreeMap::new();
-
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once(':') else {
-                continue;
-            };
-            let k = k.trim();
-            let v = v.trim();
-            if let Some(eng) = k.strip_prefix("drm-cycles-") {
-                if let Ok(n) = v.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                    *xe_cycles.entry(eng.to_string()).or_default() += n;
-                }
-                continue;
+        if let Some(eng) = k.strip_prefix("drm-total-cycles-") {
+            if let Some(n) = number() {
+                client.xe_engine(eng).total_cycles = n;
             }
-            if let Some(eng) = k.strip_prefix("drm-total-cycles-") {
-                if let Ok(n) = v.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                    let e = xe_total.entry(eng.to_string()).or_default();
-                    *e = (*e).max(n);
-                }
-                continue;
-            }
-            if let Some(eng) = k.strip_prefix("drm-engine-capacity-") {
-                if let Ok(n) = v.split_whitespace().next().unwrap_or("1").parse::<u32>() {
-                    xe_cap.insert(eng.to_string(), n.max(1));
-                }
-                continue;
-            }
-
-            match k {
-                "drm-pdev" => pdev = v.to_string(),
-                "drm-client-id" => client_id = v.to_string(),
-                // AMD gfx/compute + Intel i915 render/compute/copy
-                "drm-engine-gfx" | "drm-engine-render" | "drm-engine-compute"
-                | "drm-engine-copy" => {
-                    gfx_ns += parse_time_ns(v);
-                }
-                // Combined hardware video (AMD RX 7000 reports decode under enc/vcn_unified; i915 uses video/video-enhance)
-                "drm-engine-dec"
-                | "drm-engine-enc"
-                | "drm-engine-vcn_dec"
-                | "drm-engine-vcn_enc"
-                | "drm-engine-vcn_unified"
-                | "drm-engine-video"
-                | "drm-engine-video-enhance" => {
-                    video_ns += parse_time_ns(v);
-                }
-                // Dedicated VRAM
-                "drm-memory-vram" | "drm-resident-vram0" | "drm-resident-vram" => {
-                    vram = vram.max(parse_bytes(v));
-                }
-                // Shared graphics memory (integrated GPUs have no dedicated VRAM)
-                "drm-resident-gtt" | "drm-memory-gtt" | "drm-resident-system" => {
-                    gtt = gtt.max(parse_bytes(v));
-                }
-                _ => {}
-            }
-        }
-
-        if !client_id.is_empty() && !seen_clients.insert((pdev, client_id)) {
             continue;
         }
-        out.gfx_ns += gfx_ns;
-        out.video_ns += video_ns;
-        out.vram_bytes += vram;
-        out.gtt_bytes += gtt;
+        if let Some(eng) = k.strip_prefix("drm-engine-capacity-") {
+            if let Some(n) = number() {
+                client.xe_engine(eng).capacity = n.clamp(1, 1024) as u32;
+            }
+            continue;
+        }
 
-        for (eng, cyc) in xe_cycles {
-            let tot = xe_total.get(&eng).copied().unwrap_or(0);
-            let cap = xe_cap.get(&eng).copied().unwrap_or(1);
-            let entry = out.xe_engines.entry(eng).or_insert(XeEngineCounter {
-                cycles: 0,
-                total_cycles: 0,
-                capacity: cap,
-            });
-            entry.cycles = entry.cycles.saturating_add(cyc);
-            entry.total_cycles = entry.total_cycles.max(tot);
-            entry.capacity = entry.capacity.max(cap);
+        match k {
+            "drm-pdev" => pdev = v,
+            "drm-client-id" => client_id = v,
+            // AMD gfx/compute + Intel i915 render/compute/copy
+            "drm-engine-gfx" | "drm-engine-render" | "drm-engine-compute" | "drm-engine-copy" => {
+                client.gfx_ns += parse_time_ns(v);
+            }
+            // Combined hardware video (AMD RX 7000 reports decode under enc/vcn_unified; i915 uses video/video-enhance)
+            "drm-engine-dec"
+            | "drm-engine-enc"
+            | "drm-engine-vcn_dec"
+            | "drm-engine-vcn_enc"
+            | "drm-engine-vcn_unified"
+            | "drm-engine-video"
+            | "drm-engine-video-enhance" => {
+                client.video_ns += parse_time_ns(v);
+            }
+            // Dedicated VRAM
+            "drm-memory-vram" | "drm-resident-vram0" | "drm-resident-vram" => {
+                vram = vram.max(parse_bytes(v));
+            }
+            // Shared graphics memory (integrated GPUs have no dedicated VRAM)
+            "drm-resident-gtt" | "drm-memory-gtt" | "drm-resident-system" => {
+                gtt = gtt.max(parse_bytes(v));
+            }
+            _ => {}
         }
     }
 
-    out
+    // A capacity line alone (i915 has them too) is not an xe engine with counters.
+    client.xe_engines.retain(|_, e| e.total_cycles > 0);
+    let id = if client_id.is_empty() {
+        file
+    } else {
+        client_id
+    };
+    Some(ParsedDrm {
+        key: format!("{pdev}/{id}"),
+        client,
+        vram,
+        gtt,
+    })
+}
+
+impl DrmClient {
+    fn xe_engine(&mut self, name: &str) -> &mut XeEngineCounter {
+        self.xe_engines
+            .entry(name.to_string())
+            .or_insert(XeEngineCounter {
+                cycles: 0,
+                total_cycles: 0,
+                capacity: 1,
+            })
+    }
 }
 
 /// True if an Intel `xe` engine name is a hardware video engine (`vcs` / `vecs`).
@@ -841,15 +926,19 @@ mod tests {
         let xe = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t9\ndrm-resident-gtt:\t128 MiB\ndrm-cycles-rcs:\t100000\ndrm-total-cycles-rcs:\t400000\ndrm-cycles-vcs:\t50000\ndrm-total-cycles-vcs:\t400000\ndrm-engine-capacity-vcs:\t2\n";
         fs::write(tmp.join("13"), xe).unwrap();
 
-        let drm = read_proc_drm(&tmp);
-        assert!(drm.has_drm);
-        assert_eq!(drm.gfx_ns, 750_000_000);
-        assert_eq!(drm.video_ns, 150_000_000);
+        let (drm, files) = read_proc_drm(&tmp);
+        assert_eq!(drm.clients.len(), 3);
+        assert_eq!(files.len(), 3);
+        let gfx: u64 = drm.clients.values().map(|c| c.gfx_ns).sum();
+        let video: u64 = drm.clients.values().map(|c| c.video_ns).sum();
+        assert_eq!(gfx, 750_000_000);
+        assert_eq!(video, 150_000_000);
         assert_eq!(drm.vram_bytes, 256 * 1024 * 1024);
         assert_eq!(drm.gtt_bytes, 128 * 1024 * 1024);
-        assert_eq!(drm.xe_engines["rcs"].cycles, 100_000);
-        assert_eq!(drm.xe_engines["rcs"].total_cycles, 400_000);
-        assert_eq!(drm.xe_engines["vcs"].capacity, 2);
+        let xe = &drm.clients["0000:00:02.0/9"].xe_engines;
+        assert_eq!(xe["rcs"].cycles, 100_000);
+        assert_eq!(xe["rcs"].total_cycles, 400_000);
+        assert_eq!(xe["vcs"].capacity, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

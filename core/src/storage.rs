@@ -71,7 +71,40 @@ impl Store {
         } else {
             return Err("HOME is not set".to_string());
         };
-        Self::open(root)
+        let store = Self::open(root)?;
+        store.upgrade_old_files();
+        Ok(store)
+    }
+
+    /// Early versions kept the seen apps in rules.json, and without a time. Move them to
+    /// seen.json and count them as seen today, so they are cleaned up like the others.
+    fn upgrade_old_files(&self) {
+        let rules_have_seen =
+            || fs::read_to_string(self.rules_path()).is_ok_and(|s| s.contains("\"seen_names\""));
+        let undated = |seen: &BTreeMap<String, SeenApp>| seen.values().any(|a| a.last_seen_ts == 0);
+        if !rules_have_seen() && !undated(&self.load_seen()) {
+            return;
+        }
+        let Ok(_guard) = flock_file(&self.rules_lock_path(), false) else {
+            return;
+        };
+        if rules_have_seen() || undated(&self.load_seen()) {
+            let rules = self.load_rules();
+            let mut seen = rules.seen_apps.clone();
+            for (id, name) in &rules.seen_names {
+                if !is_wildcard_plugin(id) && !seen.contains_key(id) {
+                    let old = SeenApp::from_json(id, &Value::Str(name.clone()));
+                    seen.extend(old.map(|a| (id.clone(), a)));
+                }
+            }
+            let now = now_unix();
+            for app in seen.values_mut().filter(|a| a.last_seen_ts == 0) {
+                app.last_seen_ts = now;
+            }
+            if self.save_seen(&seen).is_ok() {
+                let _ = self.save_rules(&rules);
+            }
+        }
     }
 
     pub fn open(root: PathBuf) -> Result<Self, String> {
@@ -193,10 +226,12 @@ impl Store {
 
     pub fn save_rules(&self, rules: &Rules) -> Result<(), String> {
         // Persist user rules without embedding seen_names/seen_apps (which live in seen.json).
-        let mut clean = rules.clone();
-        clean.seen_names.clear();
-        clean.seen_apps.clear();
-        atomic_write(&self.rules_path(), &clean.to_json().to_json_pretty())
+        let mut val = rules.to_json();
+        if let Value::Obj(m) = &mut val {
+            m.remove("seen_names");
+            m.remove("seen_apps");
+        }
+        atomic_write(&self.rules_path(), &val.to_json_pretty())
     }
 
     pub fn load_seen(&self) -> BTreeMap<String, SeenApp> {
@@ -207,7 +242,7 @@ impl Store {
         {
             for (k, v) in obj_map {
                 // Skip invalid wildcard plugin IDs from older builds (e.g. `opendeck:*`).
-                if k.starts_with("opendeck:") && (k.contains('*') || k.contains('?')) {
+                if is_wildcard_plugin(k) {
                     continue;
                 }
                 if let Some(sa) = SeenApp::from_json(k, v) {
@@ -233,25 +268,10 @@ impl Store {
         }
     }
 
-    /// Remove seen apps that haven't been observed for `rules.forget_inactive_days` days,
-    /// while always keeping apps that have a Pin, Focus, or Ignore rule.
+    /// `forget_inactive` for the saved list.
     pub fn prune_seen(&self, rules: &Rules, now_ts: u64) -> usize {
-        if rules.forget_inactive_days == 0 {
-            return 0;
-        }
-        let cutoff = now_ts.saturating_sub(rules.forget_inactive_days * 86_400);
         let mut seen = self.load_seen();
-        let before = seen.len();
-        seen.retain(|id, app| {
-            let has_rule = rules.pinned.contains(id)
-                || rules.focused.contains(id)
-                || rules.ignored.contains(id);
-            if has_rule {
-                return true;
-            }
-            app.last_seen_ts == 0 || app.last_seen_ts >= cutoff
-        });
-        let removed = before.saturating_sub(seen.len());
+        let removed = forget_inactive(&mut seen, rules, now_ts);
         if removed > 0 {
             let _ = self.save_seen(&seen);
         }
@@ -439,6 +459,28 @@ impl Store {
     }
 }
 
+/// Remove apps not seen for `rules.forget_inactive_days` days. Apps with a Pin, Focus or Ignore
+/// rule always stay. Returns how many were removed.
+pub fn forget_inactive(seen: &mut BTreeMap<String, SeenApp>, rules: &Rules, now_ts: u64) -> usize {
+    if rules.forget_inactive_days == 0 {
+        return 0;
+    }
+    let cutoff = now_ts.saturating_sub(rules.forget_inactive_days * 86_400);
+    let before = seen.len();
+    seen.retain(|id, app| {
+        app.last_seen_ts >= cutoff
+            || rules.pinned.contains(id)
+            || rules.focused.contains(id)
+            || rules.ignored.contains(id)
+    });
+    before - seen.len()
+}
+
+/// Plugin names with a wildcard, such as `opendeck:*`, that early versions saved by mistake.
+fn is_wildcard_plugin(id: &str) -> bool {
+    id.starts_with("opendeck:") && id.contains(['*', '?'])
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
@@ -536,6 +578,8 @@ mod tests {
             end_ts,
             until_ts: 0,
             has_battery: false,
+            session_focused: std::collections::BTreeSet::new(),
+            session_ignored: std::collections::BTreeSet::new(),
             segments: vec![Segment::new(0, end_ts - 600, "start")],
         };
 
@@ -627,5 +671,37 @@ mod tests {
         assert_eq!(store.count_history(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moves_old_seen_names_out_of_rules_and_dates_them() {
+        let tmp = env::temp_dir().join(format!("culprit-upgrade-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = Store::open(tmp.clone()).unwrap();
+        fs::write(
+            store.rules_path(),
+            r#"{"pinned":["app:mail"],"seen_names":{"app:mail":"Mail","app:old":"Old","opendeck:*":"*"}}"#,
+        )
+        .unwrap();
+        fs::write(store.seen_path(), r#"{"app:brave":"Brave"}"#).unwrap();
+
+        store.upgrade_old_files();
+
+        let text = fs::read_to_string(store.rules_path()).unwrap();
+        assert!(!text.contains("seen_names") && !text.contains("opendeck:*"));
+        assert!(store.load_rules().pinned.contains("app:mail"));
+        let seen = store.load_seen();
+        assert_eq!(
+            seen.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["app:brave", "app:mail", "app:old"]
+        );
+        let now = now_unix();
+        assert!(seen.values().all(|a| now - a.last_seen_ts < 60));
+
+        // A month later they go, except the pinned one.
+        let rules = store.load_rules();
+        assert_eq!(store.prune_seen(&rules, now + 31 * 86_400), 2);
+        assert_eq!(store.load_seen().len(), 1);
+        let _ = fs::remove_dir_all(tmp);
     }
 }

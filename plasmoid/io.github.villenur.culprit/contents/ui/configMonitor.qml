@@ -74,17 +74,10 @@ KCM.SimpleKCM {
             value: Math.round(Backend.rules.gpu_spike_pct)
             onValueModified: Backend.setRuleOption("gpu_spike_pct", value)
         }
-        C.SpinBox {
+        DecimalSpinBox {
             Kirigami.FormData.label: "Sudden CPU jump for quiet apps (%)"
             from: 20; to: 500; stepSize: 5
             value: Math.round((Backend.rules.anomaly_cpu_pct || 4.5) * 10)
-            editable: true
-            validator: DoubleValidator { bottom: 2.0; top: 50.0; decimals: 1 }
-            textFromValue: function(val, locale) { return (val / 10).toFixed(1) }
-            valueFromText: function(txt, locale) {
-                const n = Number(String(txt || "").replace(",", "."))
-                return isNaN(n) ? 45 : Math.round(n * 10)
-            }
             onValueModified: Backend.setRuleOption("anomaly_cpu_pct", (value / 10).toFixed(1))
         }
         Hint {

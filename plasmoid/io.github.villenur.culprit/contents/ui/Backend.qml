@@ -43,7 +43,7 @@ QtObject {
 
     readonly property bool viewingHistory: viewedSessionId.length > 0
     readonly property bool isRecording: !viewingHistory && !!session && session.state === "recording" && running
-    readonly property bool hasSpikes: Logic.filterSpikes(spikes, rules).length > 0
+    readonly property bool hasSpikes: Logic.filterSpikes(spikes, rules, session).length > 0
 
     property P5.DataSource exec: P5.DataSource {
         engine: "executable"
@@ -103,7 +103,7 @@ QtObject {
     }
 
     property Timer refreshSoon: Timer {
-        interval: 220
+        interval: 300 // the collector looks for new commands every 0.2 s
         repeat: false
         onTriggered: {
             backend.refresh()
@@ -113,7 +113,7 @@ QtObject {
 
     function runTagged(tag, cmdLine) {
         seq = (seq + 1) % 1000000
-        exec.connectSource("PATH=\"$HOME/.local/bin:$PATH\" " + cmdLine + " #" + tag + ":" + seq)
+        exec.connectSource("export PATH=\"$HOME/.local/bin:$PATH\"; " + cmdLine + " #" + tag + ":" + seq)
     }
 
     function refresh() {
@@ -148,12 +148,6 @@ QtObject {
         runTagged("action", bin + " start")
     }
 
-    function extendMinutes(mins) {
-        viewedSessionId = ""
-        selectedSegments = []
-        runTagged("action", bin + " extend " + Math.max(1, Math.round(mins)))
-    }
-
     function startUntil(unixSec) {
         viewedSessionId = ""
         selectedSegments = []
@@ -166,6 +160,13 @@ QtObject {
 
     function setAppRule(action, appId) {
         runTagged("action", bin + " rules " + action + " " + Logic.shellQuote(appId))
+    }
+
+    // Several rule commands for one app, in this order. The session ones go to the shown session.
+    function runRules(commands, appId) {
+        const saved = viewingHistory ? (" --session " + Logic.shellQuote(viewedSessionId)) : ""
+        runTagged("action", commands.map(c => bin + " rules " + c + " " + Logic.shellQuote(appId)
+            + (c.startsWith("session-") ? saved : "")).join(" && "))
     }
 
     function setRuleOption(key, value) {

@@ -13,14 +13,6 @@ function fmtDuration(secs) {
     return remM > 0 ? (h + " h " + remM + " m") : (h + " h");
 }
 
-function shortSpan(mins) {
-    var m = Math.max(0, Math.round(mins || 0));
-    if (m < 60) return m + " min";
-    var h = Math.floor(m / 60);
-    var r = m % 60;
-    return r ? (h + " h " + r + " m") : (h + " h");
-}
-
 function fmtBytes(bytes) {
     var b = Math.max(0, bytes || 0);
     var mib = 1024 * 1024;
@@ -60,16 +52,34 @@ function fmtDateShort(unixSecs) {
     return d.getDate() + "." + (d.getMonth() + 1) + ". " + fmtClock(unixSecs);
 }
 
-// Parses "HH:MM" into the next future unix timestamp in seconds, or 0 if invalid.
+// Parses "HH:MM" (clock time) OR a duration like "30m", "2h", "1h30m", or "45" (minutes)
+// into a future unix timestamp in seconds, or 0 if invalid.
 function nextTimeSec(text, nowMs) {
-    var m = /^\s*(\d{1,2})[:.](\d{2})\s*$/.exec(text || "");
-    if (!m) return 0;
-    var h = Number(m[1]), min = Number(m[2]);
-    if (h > 23 || min > 59) return 0;
-    var d = new Date(nowMs);
-    d.setHours(h, min, 0, 0);
-    if (d.getTime() <= nowMs) d.setDate(d.getDate() + 1);
-    return Math.floor(d.getTime() / 1000);
+    var raw = String(text || "").trim().toLowerCase();
+    if (!raw) return 0;
+
+    // Clock time: HH:MM or HH.MM
+    var m = /^(\d{1,2})[:.](\d{2})$/.exec(raw);
+    if (m) {
+        var h = Number(m[1]), min = Number(m[2]);
+        if (h > 23 || min > 59) return 0;
+        var d = new Date(nowMs);
+        d.setHours(h, min, 0, 0);
+        if (d.getTime() <= nowMs) d.setDate(d.getDate() + 1);
+        return Math.floor(d.getTime() / 1000);
+    }
+
+    // Duration: "1h30m", "2 h", "1.5h", "1,5h", "30m", "30 min", "45" (plain minutes)
+    var dm = /^(?:(\d+(?:[.,]\d+)?)\s*h)?\s*(?:(\d+)\s*(?:m|min)?)?$/.exec(raw);
+    if (dm && (dm[1] !== undefined || dm[2] !== undefined)) {
+        var hours = dm[1] !== undefined ? Number(dm[1].replace(",", ".")) : 0;
+        var mins = dm[2] !== undefined ? Number(dm[2]) : 0;
+        var totalSecs = Math.round(hours * 3600 + mins * 60);
+        if (totalSecs >= 60 && totalSecs <= 7 * 86400) {
+            return Math.floor(nowMs / 1000) + totalSecs;
+        }
+    }
+    return 0;
 }
 
 function cutLabel(reason) {
@@ -176,15 +186,100 @@ function buildSystemGroup(members, isPinned, isIgnored) {
     return g;
 }
 
-function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored) {
-    var r = rules || { pinned: [], focused: [], ignored: [] };
+// Pin, Focus and Ignore state of one app: the permanent rules plus those of this session.
+function ruleState(id, rules, session) {
+    var r = rules || {}, s = session || {};
+    var ignoredAlways = hasId(r.ignored, id);
+    var ignored = ignoredAlways || hasId(s.session_ignored, id);
+    var focusedAlways = hasId(r.focused, id);
+    return {
+        pinned: hasId(r.pinned, id),
+        focused: !ignored && (focusedAlways || hasId(s.session_focused, id)),
+        focusedAlways: focusedAlways,
+        ignored: ignored,
+        ignoredAlways: ignoredAlways
+    };
+}
+
+// What a click on Focus or Ignore does: "session", "always" or "off".
+function nextRule(isOn, isAlways, ctrlHeld) {
+    if (ctrlHeld) return isOn && isAlways ? "off" : "always";
+    return isOn ? "off" : "session";
+}
+
+function secs(ms) {
+    return String(Math.round(ms / 10) / 100) + " s";
+}
+
+function focusTip(st, focusMs, normalMs) {
+    if (st.focused && st.focusedAlways) {
+        return "Always focused, saved in Apps & Rules. Click to stop.";
+    }
+    if (st.focused) {
+        return "Focused for this session: checked every " + secs(focusMs) + ". Click to stop."
+            + "\nCtrl+click: always focus";
+    }
+    return "Focus for this session: check it every " + secs(focusMs) + " instead of " + secs(normalMs)
+        + ", with its threads, open files and GPU engines."
+        + "\nCtrl+click: always focus";
+}
+
+function ignoreTip(st) {
+    if (st.ignored && st.ignoredAlways) {
+        return "Always ignored, saved in Apps & Rules. Click to show it again.";
+    }
+    if (st.ignored) {
+        return "Hidden for this session. Click to show it again.\nCtrl+click: always ignore";
+    }
+    return "Hide it and its spikes for this session.\nCtrl+click: always ignore";
+}
+
+// The commands for the program, in order. how: "session", "always" or "off".
+function ruleCommands(rule, how) {
+    if (how === "session") return ["session-" + rule];
+    return [how === "always" ? rule : "un" + rule, "session-un" + rule];
+}
+
+// Message after a click on Focus or Ignore.
+function ruleMessage(r) {
+    if (!r) return "";
+    if (r.rule === "focus") {
+        return r.how === "always" ? r.name + " is now always focused." : "Focusing on " + r.name + " for this session.";
+    }
+    return r.how === "always" ? r.name + " is now always ignored." : r.name + " is hidden for this session.";
+}
+
+// The rule commands that bring back the state before a click on Focus or Ignore.
+// A permanent Ignore also removed the pin and focus, and a permanent Focus added a pin.
+function undoCommands(r) {
+    var was = r.before, out = ruleCommands(r.rule, "off");
+    if (r.how === "always" && was.pinned) out.push("pin");
+    if (r.how === "always" && !was.pinned) out.push("unpin");
+    if (was.ignoredAlways) out.push("ignore");
+    else if (was.ignored) out.push("session-ignore");
+    else if (was.focusedAlways) out.push("focus");
+    else if (was.focused) out.push("session-focus");
+    return out;
+}
+
+// How many apps of this session are hidden by Ignore.
+function hiddenCount(apps, rules, session) {
+    var n = 0, system = false;
+    for (var i = 0; i < (apps || []).length; i++) {
+        if (ruleState(apps[i].id, rules, session).ignored) n++;
+        if (apps[i].kind === "system") system = true;
+    }
+    if (system && ruleState("group:system", rules, session).ignored) n++;
+    return n;
+}
+
+function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored, session) {
     var out = [];
     var sysMembers = [];
     for (var i = 0; i < (apps || []).length; i++) {
         var a = apps[i];
-        var isPinned = hasId(r.pinned, a.id);
-        var isFocused = hasId(r.focused, a.id);
-        var isIgnored = hasId(r.ignored, a.id);
+        var st = ruleState(a.id, rules, session);
+        var isPinned = st.pinned, isFocused = st.focused, isIgnored = st.ignored;
         var sysAlert = isSystemMisbehaving(a);
 
         if (isIgnored && !showIgnored) continue;
@@ -192,11 +287,13 @@ function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored) {
         var decorated = Object.assign({}, a, {
             _pinned: isPinned,
             _focused: isFocused,
+            _focusedAlways: st.focusedAlways,
             _ignored: isIgnored,
+            _ignoredAlways: st.ignoredAlways,
             _systemAlert: sysAlert
         });
 
-        // 0 = Apps & plugins: roll non-pinned/non-focused system services into ONE summary "System" row.
+        // 0 = Grouped: roll non-pinned/non-focused system services into ONE summary "System" row.
         if (filterIdx === 0 && a.kind === "system" && !isPinned && !isFocused) {
             if (!isIgnored) sysMembers.push(decorated);
             continue;
@@ -210,10 +307,11 @@ function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored) {
     }
 
     if (filterIdx === 0 && sysMembers.length > 0) {
-        var sysPinned = hasId(r.pinned, "group:system");
-        var sysIgnored = hasId(r.ignored, "group:system");
-        if (!sysIgnored || showIgnored) {
-            out.push(buildSystemGroup(sysMembers, sysPinned, sysIgnored));
+        var sys = ruleState("group:system", rules, session);
+        if (!sys.ignored || showIgnored) {
+            var grp = buildSystemGroup(sysMembers, sys.pinned, sys.ignored);
+            grp._ignoredAlways = sys.ignoredAlways;
+            out.push(grp);
         }
     }
 
@@ -289,17 +387,12 @@ function appSubLine(a) {
     return parts.join(" · ");
 }
 
-function filterSpikes(spikes, rules) {
-    var r = rules || { ignored: [] };
-    var ignoreSys = hasId(r.ignored, "group:system");
-    var out = [];
-    for (var i = 0; i < (spikes || []).length; i++) {
-        var sp = spikes[i];
-        if (hasId(r.ignored, sp.app_id)) continue;
-        if (ignoreSys && sp.app_kind === "system") continue;
-        out.push(sp);
-    }
-    return out;
+function filterSpikes(spikes, rules, session) {
+    var hideSystem = ruleState("group:system", rules, session).ignored;
+    return (spikes || []).filter(function(sp) {
+        if (hideSystem && sp.app_kind === "system") return false;
+        return !ruleState(sp.app_id, rules, session).ignored;
+    });
 }
 
 // Group spike events by app/plugin and sort worst culprits first.

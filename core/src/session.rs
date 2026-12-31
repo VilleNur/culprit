@@ -10,7 +10,9 @@ use crate::model::{
     AppKind, AppMetrics, Rules, SeenApp, Segment, Session, SpikeEvent, ThreadStat, TrendPoint,
     compute_battery_shares, round1, round2,
 };
-use crate::sensors::{DrmUsage, ProcKey, SystemSnapshot, is_xe_video_engine};
+use crate::sensors::{
+    DrmClient, DrmUsage, ProcKey, ProcSample, SystemSnapshot, is_xe_video_engine,
+};
 
 #[derive(Clone, Debug)]
 struct PendingSpike {
@@ -31,17 +33,135 @@ struct PendingSpike {
 struct PrevProc {
     cpu_ticks: u64,
     wakeups: u64,
-    io_read_bytes: u64,
-    io_write_bytes: u64,
-    drm: Option<DrmUsage>,
+    wakeups_all_threads: bool,
+    io: Option<(u64, u64)>,
+    drm: Option<PrevDrm>,
     last_total_cpu_ticks: u64,
     last_elapsed_secs: f64,
+}
+
+/// Last graphics counters of a process, with the times they are from.
+#[derive(Clone, Debug)]
+struct PrevDrm {
+    clients: BTreeMap<String, DrmClient>,
+    read_at: f64,
+    /// When all its open files were last checked. A client first seen now is younger than this.
+    looked_at: f64,
+}
+
+impl PrevDrm {
+    /// None when the graphics counters are still unknown.
+    fn next(cur: Option<&DrmUsage>, prev: Option<&PrevDrm>, now: f64) -> Option<Self> {
+        let Some(cur) = cur else {
+            return prev.cloned();
+        };
+        Some(Self {
+            clients: cur.clients.clone(),
+            read_at: now,
+            looked_at: match prev {
+                Some(p) if !cur.full_look => p.looked_at,
+                _ => now,
+            },
+        })
+    }
+}
+
+impl PrevProc {
+    fn next(cur: &ProcSample, prev: Option<&PrevProc>, total_cpu_ticks: u64, now: f64) -> Self {
+        Self {
+            cpu_ticks: cur.cpu_ticks,
+            wakeups: cur.wakeups,
+            wakeups_all_threads: cur.wakeups_all_threads,
+            // Not read now means unknown, not zero: keep the older counters.
+            io: cur.io.or(prev.and_then(|p| p.io)),
+            drm: PrevDrm::next(cur.drm.as_ref(), prev.and_then(|p| p.drm.as_ref()), now),
+            last_total_cpu_ticks: total_cpu_ticks,
+            last_elapsed_secs: now,
+        }
+    }
+}
+
+/// Graphics use of one process since its earlier reading.
+#[derive(Clone, Copy, Debug, Default)]
+struct GpuDelta {
+    gfx_secs: f64,
+    video_secs: f64,
+    /// Share of the GPU over the time the use is spread on.
+    pct: f64,
+    /// `pct` multiplied by that time, for averages.
+    pct_secs: f64,
+}
+
+impl GpuDelta {
+    fn add(&mut self, gfx_secs: f64, video_secs: f64, over_secs: f64) {
+        let over = over_secs.max(0.1);
+        let pct = ((gfx_secs + video_secs) / over * 100.0).min(100.0);
+        self.gfx_secs += gfx_secs;
+        self.video_secs += video_secs;
+        self.pct += pct;
+        self.pct_secs += pct * over;
+    }
+}
+
+/// `new_proc_secs`: for a process that started after the previous full scan, the time its use is
+/// spread on. None for a process whose earlier use is unknown.
+fn gpu_delta(
+    cur: &DrmUsage,
+    prev: Option<&PrevDrm>,
+    new_proc_secs: Option<f64>,
+    now: f64,
+) -> GpuDelta {
+    let mut out = GpuDelta::default();
+    for (key, c) in &cur.clients {
+        if let Some(p) = prev
+            && let Some(before) = p.clients.get(key)
+        {
+            let secs = now - p.read_at;
+            let mut gfx = c.gfx_ns.saturating_sub(before.gfx_ns) as f64 / 1e9;
+            let mut video = c.video_ns.saturating_sub(before.video_ns) as f64 / 1e9;
+            for (eng, e) in &c.xe_engines {
+                let Some(b) = before.xe_engines.get(eng) else {
+                    continue;
+                };
+                let total = e.total_cycles.saturating_sub(b.total_cycles);
+                if total == 0 {
+                    continue;
+                }
+                let used = e.cycles.saturating_sub(b.cycles) as f64;
+                let part = (used / (total as f64 * f64::from(e.capacity.max(1)))).min(1.0);
+                if is_xe_video_engine(eng) {
+                    video += part * secs;
+                } else {
+                    gfx += part * secs;
+                }
+            }
+            out.add(gfx, video, secs);
+        } else if let Some(secs) = prev.map(|p| now - p.looked_at).or(new_proc_secs) {
+            // A client that appeared since the last look: its counters started from zero after
+            // that. More use than fits in the time means an older client handed over by another
+            // process, so this reading is only its starting point.
+            // (Intel xe counts GPU clocks, so it always needs two readings.)
+            let gfx = c.gfx_ns as f64 / 1e9;
+            let video = c.video_ns as f64 / 1e9;
+            if gfx.max(video) <= secs * 1.1 + 0.1 {
+                out.add(gfx, video, secs);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct IngestResult {
     pub cut_segment: bool,
     pub new_spikes: Vec<SpikeEvent>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FullScan {
+    boottime: f64,
+    total_cpu_ticks: u64,
+    elapsed_secs: f64,
 }
 
 /// Stateful aggregator turning consecutive `SystemSnapshot`s into segmented session data.
@@ -52,6 +172,8 @@ pub struct SessionEngine {
     prev_boottime: f64,
     prev_wall_ts: u64,
     prev_total_cpu_ticks: u64,
+    /// The previous scan of all processes. One not seen in it and started after it is new.
+    full_scan: FullScan,
     prev_plasma_pid: Option<u32>,
     elapsed_active_secs: f64,
     prev_procs: HashMap<ProcKey, PrevProc>,
@@ -73,6 +195,7 @@ impl SessionEngine {
             prev_boottime: 0.0,
             prev_wall_ts: 0,
             prev_total_cpu_ticks: 0,
+            full_scan: FullScan::default(),
             prev_plasma_pid: None,
             elapsed_active_secs: 0.0,
             prev_procs: HashMap::new(),
@@ -101,6 +224,12 @@ impl SessionEngine {
             .segments
             .push(Segment::new(idx, now_ts, reason));
         self.reset_baselines();
+    }
+
+    /// Forget all spikes, also one that is still going on: it counts again as a new one.
+    pub fn clear_spikes(&mut self) {
+        self.pending_spikes.clear();
+        self.session.clear_spikes();
     }
 
     fn reset_baselines(&mut self) {
@@ -161,7 +290,8 @@ impl SessionEngine {
         self.elapsed_active_secs += dt;
         let now_elapsed = self.elapsed_active_secs;
         let seg_idx = self.session.segments.len() - 1;
-        let prev_boot_ticks = (self.prev_boottime * self.clock_ticks_per_sec) as u64;
+        let full_scan = self.full_scan;
+        let full_scan_ticks = (full_scan.boottime * self.clock_ticks_per_sec) as u64;
         let fallback_total_cpu_delta = snap
             .cpu_total_ticks
             .saturating_sub(self.prev_total_cpu_ticks);
@@ -172,7 +302,10 @@ impl SessionEngine {
             kind: AppKind,
             cpu_ticks: u64,
             cpu_pct_sum: f64,
-            proc_dt_max: f64,
+            cpu_pct_secs: f64,
+            /// Longest time since the previous reading, from processes that had one.
+            known_dt: Option<f64>,
+            new_dt: f64,
             rss_bytes: u64,
             wakeups: u64,
             io_read: u64,
@@ -181,6 +314,7 @@ impl SessionEngine {
             gfx_secs: f64,
             video_secs: f64,
             gpu_pct_sum: f64,
+            gpu_pct_secs: f64,
             vram_bytes: u64,
             gtt_bytes: u64,
             fd_count: Option<u32>,
@@ -197,62 +331,56 @@ impl SessionEngine {
             let focused = rules.focused.contains(&cur.app.id);
             let prev_opt = self.prev_procs.get(key).cloned();
 
-            // Preserve previous DRM counters if DRM wasn't read on this tick (unknown, not zero!).
-            let stored_drm = cur
-                .drm
-                .clone()
-                .or_else(|| prev_opt.as_ref().and_then(|p| p.drm.clone()));
-
-            // Update stored per-process baseline immediately for the next scan.
             self.prev_procs.insert(
                 *key,
-                PrevProc {
-                    cpu_ticks: cur.cpu_ticks,
-                    wakeups: cur.wakeups,
-                    io_read_bytes: cur.io_read_bytes,
-                    io_write_bytes: cur.io_write_bytes,
-                    drm: stored_drm,
-                    last_total_cpu_ticks: snap.cpu_total_ticks,
-                    last_elapsed_secs: now_elapsed,
-                },
+                PrevProc::next(cur, prev_opt.as_ref(), snap.cpu_total_ticks, now_elapsed),
             );
 
-            // Compute delta against this process's own previous sample.
-            // If this is a brand-new process spawned after the previous scan (starttime >= prev_boottime),
-            // count its work from 0 ticks so short-lived bursty processes aren't missed.
-            let (
-                proc_dt,
-                total_cpu_delta,
-                cpu_ticks,
-                wakeups,
-                io_read,
-                io_write,
-                is_new_since_prev,
-            ) = if let Some(ref p) = prev_opt {
-                let pdt = (now_elapsed - p.last_elapsed_secs).clamp(0.1, 60.0);
-                let tot = snap.cpu_total_ticks.saturating_sub(p.last_total_cpu_ticks);
-                (
-                    pdt,
-                    tot,
-                    cur.cpu_ticks.saturating_sub(p.cpu_ticks),
-                    cur.wakeups.saturating_sub(p.wakeups),
-                    cur.io_read_bytes.saturating_sub(p.io_read_bytes),
-                    cur.io_write_bytes.saturating_sub(p.io_write_bytes),
-                    false,
-                )
-            } else if cur.starttime > 0 && cur.starttime >= prev_boot_ticks {
-                (
-                    dt,
-                    fallback_total_cpu_delta,
-                    cur.cpu_ticks,
-                    cur.wakeups,
-                    cur.io_read_bytes,
-                    cur.io_write_bytes,
-                    true,
-                )
-            } else {
-                (dt, 0, 0, 0, 0, 0, false)
-            };
+            // Compare with this process's own previous reading. One that started after the previous
+            // full scan is counted from zero, so short bursts aren't missed. Any other process seen
+            // for the first time only gets its starting point.
+            let mut new_proc_secs = None;
+            let (proc_dt, total_cpu_delta, cpu_ticks, wakeups, (io_read, io_write)) =
+                if let Some(p) = &prev_opt {
+                    (
+                        (now_elapsed - p.last_elapsed_secs).max(0.1),
+                        snap.cpu_total_ticks.saturating_sub(p.last_total_cpu_ticks),
+                        cur.cpu_ticks.saturating_sub(p.cpu_ticks),
+                        // Main thread and all threads are different counters.
+                        if cur.wakeups_all_threads == p.wakeups_all_threads {
+                            cur.wakeups.saturating_sub(p.wakeups)
+                        } else {
+                            0
+                        },
+                        match (cur.io, p.io) {
+                            (Some((r, w)), Some((pr, pw))) => {
+                                (r.saturating_sub(pr), w.saturating_sub(pw))
+                            }
+                            _ => (0, 0),
+                        },
+                    )
+                } else if cur.starttime > 0 && cur.starttime >= full_scan_ticks {
+                    let age = snap.boottime_secs - cur.starttime as f64 / self.clock_ticks_per_sec;
+                    let (secs, total) = if age <= dt {
+                        (dt, fallback_total_cpu_delta)
+                    } else {
+                        (
+                            (now_elapsed - full_scan.elapsed_secs).max(dt),
+                            snap.cpu_total_ticks
+                                .saturating_sub(full_scan.total_cpu_ticks),
+                        )
+                    };
+                    new_proc_secs = Some(secs);
+                    (
+                        secs,
+                        total,
+                        cur.cpu_ticks,
+                        cur.wakeups,
+                        cur.io.unwrap_or((0, 0)),
+                    )
+                } else {
+                    (dt, 0, 0, 0, (0, 0))
+                };
 
             let proc_cpu_pct = if total_cpu_delta > 0 {
                 ((cpu_ticks as f64 * 100.0) / total_cpu_delta as f64).min(100.0)
@@ -260,50 +388,11 @@ impl SessionEngine {
                 0.0
             };
 
-            // Compute GPU delta across AMD/i915 (nanoseconds) and Intel xe (cycle ratios).
-            let mut drm_known = false;
-            let mut proc_gfx_secs = 0.0;
-            let mut proc_video_secs = 0.0;
-            let mut proc_vram = 0u64;
-            let mut proc_gtt = 0u64;
-            let mut proc_gpu_pct = 0.0;
-
-            if let Some(cur_drm) = &cur.drm {
-                drm_known = true;
-                proc_vram = cur_drm.vram_bytes;
-                proc_gtt = cur_drm.gtt_bytes;
-
-                if let Some(prev_drm) = prev_opt.as_ref().and_then(|p| p.drm.as_ref()) {
-                    let d_gfx_ns = cur_drm.gfx_ns.saturating_sub(prev_drm.gfx_ns);
-                    let d_vid_ns = cur_drm.video_ns.saturating_sub(prev_drm.video_ns);
-                    proc_gfx_secs += d_gfx_ns as f64 / 1e9;
-                    proc_video_secs += d_vid_ns as f64 / 1e9;
-
-                    for (eng, cur_e) in &cur_drm.xe_engines {
-                        if let Some(prev_e) = prev_drm.xe_engines.get(eng) {
-                            let d_cyc = cur_e.cycles.saturating_sub(prev_e.cycles);
-                            let d_tot = cur_e.total_cycles.saturating_sub(prev_e.total_cycles);
-                            if d_tot > 0 {
-                                let cap = cur_e.capacity.max(1) as f64;
-                                let frac = (d_cyc as f64 / (d_tot as f64 * cap)).clamp(0.0, 1.0);
-                                let eng_secs = frac * proc_dt;
-                                if is_xe_video_engine(eng) {
-                                    proc_video_secs += eng_secs;
-                                } else {
-                                    proc_gfx_secs += eng_secs;
-                                }
-                            }
-                        }
-                    }
-                } else if is_new_since_prev {
-                    // Freshly started process: AMD/i915 counters start at 0.
-                    // (Intel xe total_cycles is a global GPU clock, so it needs two samples.)
-                    proc_gfx_secs += cur_drm.gfx_ns as f64 / 1e9;
-                    proc_video_secs += cur_drm.video_ns as f64 / 1e9;
-                }
-
-                proc_gpu_pct = (((proc_gfx_secs + proc_video_secs) / proc_dt) * 100.0).min(100.0);
-            }
+            let prev_drm = prev_opt.as_ref().and_then(|p| p.drm.as_ref());
+            let gpu = cur
+                .drm
+                .as_ref()
+                .map(|d| gpu_delta(d, prev_drm, new_proc_secs, now_elapsed));
 
             let mut proc_threads = Vec::new();
             if focused {
@@ -332,7 +421,9 @@ impl SessionEngine {
                     kind: cur.app.kind.clone(),
                     cpu_ticks: 0,
                     cpu_pct_sum: 0.0,
-                    proc_dt_max: proc_dt,
+                    cpu_pct_secs: 0.0,
+                    known_dt: None,
+                    new_dt: 0.0,
                     rss_bytes: 0,
                     wakeups: 0,
                     io_read: 0,
@@ -341,6 +432,7 @@ impl SessionEngine {
                     gfx_secs: 0.0,
                     video_secs: 0.0,
                     gpu_pct_sum: 0.0,
+                    gpu_pct_secs: 0.0,
                     vram_bytes: 0,
                     gtt_bytes: 0,
                     fd_count: None,
@@ -351,19 +443,25 @@ impl SessionEngine {
                 });
 
             entry.cpu_ticks += cpu_ticks;
-            entry.cpu_pct_sum = (entry.cpu_pct_sum + proc_cpu_pct).min(100.0);
-            entry.proc_dt_max = entry.proc_dt_max.max(proc_dt);
+            entry.cpu_pct_sum += proc_cpu_pct;
+            entry.cpu_pct_secs += proc_cpu_pct * proc_dt;
+            if prev_opt.is_some() {
+                entry.known_dt = Some(entry.known_dt.unwrap_or(0.0).max(proc_dt));
+            } else {
+                entry.new_dt = entry.new_dt.max(proc_dt);
+            }
             entry.rss_bytes += cur.rss_bytes;
             entry.wakeups += wakeups;
             entry.io_read += io_read;
             entry.io_write += io_write;
-            if drm_known {
+            if let (Some(g), Some(d)) = (gpu, &cur.drm) {
                 entry.drm_known = true;
-                entry.gfx_secs += proc_gfx_secs;
-                entry.video_secs += proc_video_secs;
-                entry.gpu_pct_sum = (entry.gpu_pct_sum + proc_gpu_pct).min(100.0);
-                entry.vram_bytes += proc_vram;
-                entry.gtt_bytes += proc_gtt;
+                entry.gfx_secs += g.gfx_secs;
+                entry.video_secs += g.video_secs;
+                entry.gpu_pct_sum += g.pct;
+                entry.gpu_pct_secs += g.pct_secs;
+                entry.vram_bytes += d.vram_bytes;
+                entry.gtt_bytes += d.gtt_bytes;
             }
             if let Some(fds) = cur.fd_count {
                 entry.fd_count = Some(entry.fd_count.unwrap_or(0) + fds);
@@ -393,11 +491,14 @@ impl SessionEngine {
             if seg.battery.start_pct.is_none() {
                 seg.battery.start_pct = snap.battery.capacity_pct;
             }
-            if snap.battery.capacity_pct.is_some() {
-                seg.battery.end_pct = snap.battery.capacity_pct;
-            }
-            if let (Some(s), Some(e)) = (seg.battery.start_pct, seg.battery.end_pct) {
-                seg.battery.active_drain_pct = (s - e).max(0.0);
+            if let Some(now_pct) = snap.battery.capacity_pct {
+                // Step by step, so charging in between doesn't hide what was used before it.
+                if snap.battery.discharging
+                    && let Some(before) = seg.battery.end_pct
+                {
+                    seg.battery.active_drain_pct += (before - now_pct).max(0.0);
+                }
+                seg.battery.end_pct = Some(now_pct);
             }
             seg.battery.discharging_now = snap.battery.discharging;
             seg.battery.last_watts = snap.battery.watts;
@@ -428,11 +529,19 @@ impl SessionEngine {
         let on_battery_now = snap.battery.present && snap.battery.discharging;
 
         for (app_id, t) in per_app {
-            let cpu_pct = t.cpu_pct_sum;
+            // Several processes together can't use more than 100%: scale the averages the same way.
+            let cap = |sum: f64, secs: f64| {
+                if sum > 100.0 {
+                    (100.0, secs * 100.0 / sum)
+                } else {
+                    (sum, secs)
+                }
+            };
+            let (cpu_pct, cpu_pct_secs) = cap(t.cpu_pct_sum, t.cpu_pct_secs);
+            let (gpu_pct, gpu_pct_secs) = cap(t.gpu_pct_sum, t.gpu_pct_secs);
             let cpu_secs = t.cpu_ticks as f64 / self.clock_ticks_per_sec;
             let gpu_secs = t.gfx_secs + t.video_secs;
-            let gpu_pct = t.gpu_pct_sum;
-            let app_dt = t.proc_dt_max;
+            let app_dt = t.known_dt.unwrap_or(t.new_dt);
 
             let is_notable = t.cpu_ticks > 0
                 || t.rss_bytes > 0
@@ -486,7 +595,7 @@ impl SessionEngine {
             }
             app.present_secs += app_dt;
             app.cpu_secs += cpu_secs;
-            app.cpu_sum_pct_secs += cpu_pct * app_dt;
+            app.cpu_sum_pct_secs += cpu_pct_secs;
             app.cpu_peak_pct = app.cpu_peak_pct.max(cpu_pct);
             app.cpu_last_pct = cpu_pct;
 
@@ -496,7 +605,7 @@ impl SessionEngine {
 
             if t.drm_known {
                 app.gpu_secs += gpu_secs;
-                app.gpu_sum_pct_secs += gpu_pct * app_dt;
+                app.gpu_sum_pct_secs += gpu_pct_secs;
                 app.gpu_peak_pct = app.gpu_peak_pct.max(gpu_pct);
                 app.gpu_last_pct = gpu_pct;
                 app.gpu_engines.gfx_secs += t.gfx_secs;
@@ -614,6 +723,13 @@ impl SessionEngine {
         self.prev_boottime = snap.boottime_secs;
         self.prev_wall_ts = now_ts;
         self.prev_total_cpu_ticks = snap.cpu_total_ticks;
+        if is_full_scan {
+            self.full_scan = FullScan {
+                boottime: snap.boottime_secs,
+                total_cpu_ticks: snap.cpu_total_ticks,
+                elapsed_secs: now_elapsed,
+            };
+        }
         if snap.plasma_pid.is_some() {
             self.prev_plasma_pid = snap.plasma_pid;
         }
@@ -628,6 +744,11 @@ impl SessionEngine {
         self.prev_boottime = snap.boottime_secs;
         self.prev_wall_ts = now_ts;
         self.prev_total_cpu_ticks = snap.cpu_total_ticks;
+        self.full_scan = FullScan {
+            boottime: snap.boottime_secs,
+            total_cpu_ticks: snap.cpu_total_ticks,
+            elapsed_secs: self.elapsed_active_secs,
+        };
         if snap.plasma_pid.is_some() {
             self.prev_plasma_pid = snap.plasma_pid;
         }
@@ -646,18 +767,8 @@ impl SessionEngine {
         }
         self.prev_procs.clear();
         for (key, p) in &snap.procs {
-            self.prev_procs.insert(
-                *key,
-                PrevProc {
-                    cpu_ticks: p.cpu_ticks,
-                    wakeups: p.wakeups,
-                    io_read_bytes: p.io_read_bytes,
-                    io_write_bytes: p.io_write_bytes,
-                    drm: p.drm.clone(),
-                    last_total_cpu_ticks: snap.cpu_total_ticks,
-                    last_elapsed_secs: self.elapsed_active_secs,
-                },
-            );
+            let first = PrevProc::next(p, None, snap.cpu_total_ticks, self.elapsed_active_secs);
+            self.prev_procs.insert(*key, first);
         }
         self.prev_thread_ticks.clear();
         for (key, p) in &snap.procs {
@@ -1173,11 +1284,14 @@ pub fn format_report_with_redactions(
         out.push_str(&format!("Battery: {drain}{sleep_s} · Avg {watts}\n"));
     }
 
-    let ignore_sys = rules.ignored.contains("group:system");
+    let eff_rules = rules.with_session(session);
+    let ignore_sys = eff_rules.ignored.contains("group:system");
     let shares = compute_battery_shares(&apps, &bat);
     let mut list: Vec<&AppMetrics> = apps
         .values()
-        .filter(|a| !rules.ignored.contains(&a.id) && !(ignore_sys && a.kind == AppKind::System))
+        .filter(|a| {
+            !eff_rules.ignored.contains(&a.id) && !(ignore_sys && a.kind == AppKind::System)
+        })
         .collect();
     list.sort_by(|a, b| b.cpu_secs.total_cmp(&a.cpu_secs));
 
@@ -1208,7 +1322,8 @@ pub fn format_report_with_redactions(
     let visible_spikes: Vec<&SpikeEvent> = spikes
         .iter()
         .filter(|sp| {
-            !rules.ignored.contains(&sp.app_id) && !(ignore_sys && sp.app_kind == AppKind::System)
+            !eff_rules.ignored.contains(&sp.app_id)
+                && !(ignore_sys && sp.app_kind == AppKind::System)
         })
         .collect();
 
@@ -1290,7 +1405,16 @@ pub fn fmt_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::desktop::ResolvedApp;
-    use crate::sensors::{BatteryReading, DrmUsage, ProcSample, XeEngineCounter};
+    use crate::sensors::{BatteryReading, XeEngineCounter};
+
+    /// A full look that found this one graphics client.
+    fn drm_with(client: DrmClient) -> DrmUsage {
+        DrmUsage {
+            full_look: true,
+            clients: BTreeMap::from([("gpu/1".to_string(), client)]),
+            ..Default::default()
+        }
+    }
 
     fn make_proc(
         comm: &str,
@@ -1312,9 +1436,9 @@ mod tests {
             cpu_ticks: ticks,
             rss_bytes: rss,
             wakeups: ticks * 2,
-            io_read_bytes: 0,
-            io_write_bytes: 0,
-            drm: Some(DrmUsage::default()),
+            wakeups_all_threads: false,
+            io: Some((0, 0)),
+            drm: Some(drm_with(DrmClient::default())),
             fd_count: None,
             threads: vec![],
         }
@@ -1363,6 +1487,8 @@ mod tests {
             end_ts: 1000,
             until_ts: 0,
             has_battery: false,
+            session_focused: std::collections::BTreeSet::new(),
+            session_ignored: std::collections::BTreeSet::new(),
             segments: vec![Segment::new(0, 1000, "start")],
         }
     }
@@ -1556,11 +1682,7 @@ mod tests {
         let rules = Rules::default();
         let mut eng = SessionEngine::new(empty_session("xe-self"), 100.0, BTreeMap::new());
 
-        let mut drm1 = DrmUsage {
-            has_drm: true,
-            gtt_bytes: 256 * 1024 * 1024,
-            ..Default::default()
-        };
+        let mut drm1 = DrmClient::default();
         drm1.xe_engines.insert(
             "rcs".into(),
             XeEngineCounter {
@@ -1579,7 +1701,10 @@ mod tests {
         );
 
         let mut p1 = make_proc("video", "app:video", "Video", AppKind::App, 10, 100_000_000);
-        p1.drm = Some(drm1);
+        p1.drm = Some(DrmUsage {
+            gtt_bytes: 256 * 1024 * 1024,
+            ..drm_with(drm1)
+        });
         let c1 = make_proc(
             "culprit",
             "app:culprit",
@@ -1609,11 +1734,7 @@ mod tests {
 
         // Second tick 2s later: rcs used 500_000 / 2_000_000 (25% of 2s = 0.5s);
         // vcs (capacity 2) used 800_000 / (2_000_000 * 2) = 20% of 2s = 0.4s.
-        let mut drm2 = DrmUsage {
-            has_drm: true,
-            gtt_bytes: 384 * 1024 * 1024,
-            ..Default::default()
-        };
+        let mut drm2 = DrmClient::default();
         drm2.xe_engines.insert(
             "rcs".into(),
             XeEngineCounter {
@@ -1631,7 +1752,10 @@ mod tests {
             },
         );
         let mut p2 = make_proc("video", "app:video", "Video", AppKind::App, 20, 100_000_000);
-        p2.drm = Some(drm2);
+        p2.drm = Some(DrmUsage {
+            gtt_bytes: 384 * 1024 * 1024,
+            ..drm_with(drm2)
+        });
         let c2 = make_proc(
             "culprit",
             "app:culprit",
@@ -1680,11 +1804,10 @@ mod tests {
 
         // Tick 1: app has 10s of gfx_ns
         let mut p1 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 10, 50_000_000);
-        p1.drm = Some(DrmUsage {
-            has_drm: true,
+        p1.drm = Some(drm_with(DrmClient {
             gfx_ns: 10_000_000_000,
             ..Default::default()
-        });
+        }));
         let p_other = make_proc("temp", "app:temp", "Temp", AppKind::App, 1, 1_000_000);
         let mut procs1 = HashMap::new();
         procs1.insert((1, 100), p1);
@@ -1732,11 +1855,10 @@ mod tests {
 
         // Tick 3: DRM read again, gfx_ns only grew by 100ms (not 10.1s!)
         let mut p3 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 12, 50_000_000);
-        p3.drm = Some(DrmUsage {
-            has_drm: true,
+        p3.drm = Some(drm_with(DrmClient {
             gfx_ns: 10_100_000_000,
             ..Default::default()
-        });
+        }));
         let mut procs3 = HashMap::new();
         procs3.insert((1, 100), p3);
         eng.ingest(
@@ -1940,6 +2062,8 @@ mod tests {
             end_ts: 4600,
             until_ts: 0,
             has_battery: true,
+            session_focused: std::collections::BTreeSet::new(),
+            session_ignored: std::collections::BTreeSet::new(),
             segments: vec![Segment::new(0, 1000, "start")],
         };
         s1.segments[0].active_secs = 3600.0;
@@ -2010,5 +2134,21 @@ mod tests {
         ign_sys.pinned.insert("sys:indexer".into());
         ign_sys.ignored.insert("group:system".into());
         assert!(build_trend_points(&s2, &ign_sys).is_empty());
+
+        // Session-only Focus & Ignore merge cleanly without mutating persistent Rules.
+        let mut sess = empty_session("sess-rules");
+        assert!(sess.apply_rule("session-ignore", "app:notesapp"));
+        assert!(sess.apply_rule("session-focus", "app:notesapp"));
+        assert!(sess.apply_rule("session-focus", "app:noisy"));
+        assert!(sess.apply_rule("session-ignore", "app:noisy"));
+        assert!(!sess.apply_rule("focus", "app:x"));
+        let sess = Session::from_json(&sess.to_json()).unwrap();
+        let base_rules = Rules::default();
+        let eff = base_rules.with_session(&sess);
+        assert!(eff.focused.contains("app:notesapp"));
+        assert!(eff.ignored.contains("app:noisy"));
+        assert_eq!((eff.focused.len(), eff.ignored.len()), (1, 1));
+        assert!(base_rules.focused.is_empty());
+        assert!(base_rules.ignored.is_empty());
     }
 }

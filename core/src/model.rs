@@ -588,38 +588,27 @@ impl BatterySummary {
         }
     }
 
+    /// Battery used while awake. Sleep is never included.
     pub fn drain_pct(&self) -> Option<f64> {
-        if self.active_drain_pct > 0.0 {
-            Some(self.active_drain_pct)
-        } else {
-            let diff = self.start_pct? - self.end_pct?;
-            Some(diff.max(0.0))
-        }
+        self.start_pct.map(|_| self.active_drain_pct)
     }
 
-    pub fn merge_from(&mut self, other: &BatterySummary) {
+    /// Add the next part. `slept_between`: this part follows the previous one after a sleep, so
+    /// the difference between them was lost in it.
+    pub fn merge_from(&mut self, other: &BatterySummary, slept_between: bool) {
         if !other.present {
             return;
         }
-        let other_active = if other.active_drain_pct > 0.0 {
-            other.active_drain_pct
-        } else if let (Some(s), Some(e)) = (other.start_pct, other.end_pct) {
-            (s - e).max(0.0)
-        } else {
-            0.0
-        };
         if !self.present {
             self.present = true;
             self.start_pct = other.start_pct;
-            self.active_drain_pct = other_active;
-            self.sleep_drain_pct = other.sleep_drain_pct;
-        } else {
-            if let (Some(prev_end), Some(next_start)) = (self.end_pct, other.start_pct) {
-                self.sleep_drain_pct += (prev_end - next_start).max(0.0);
-            }
-            self.active_drain_pct += other_active;
-            self.sleep_drain_pct += other.sleep_drain_pct;
+        } else if slept_between
+            && let (Some(prev_end), Some(next_start)) = (self.end_pct, other.start_pct)
+        {
+            self.sleep_drain_pct += (prev_end - next_start).max(0.0);
         }
+        self.active_drain_pct += other.active_drain_pct;
+        self.sleep_drain_pct += other.sleep_drain_pct;
         if other.end_pct.is_some() {
             self.end_pct = other.end_pct;
         }
@@ -792,18 +781,64 @@ pub struct Session {
     pub end_ts: u64,
     pub until_ts: u64, // 0 = open-ended
     pub has_battery: bool,
+    /// Session-only Focus/Ignore rules (never persist into future sessions).
+    pub session_focused: BTreeSet<String>,
+    pub session_ignored: BTreeSet<String>,
     pub segments: Vec<Segment>,
 }
 
 impl Session {
+    /// Change Focus or Ignore for this session only. False if `action` is none of these.
+    pub fn apply_rule(&mut self, action: &str, id: &str) -> bool {
+        match action {
+            "session-focus" => {
+                self.session_ignored.remove(id);
+                self.session_focused.insert(id.to_string());
+            }
+            "session-unfocus" => {
+                self.session_focused.remove(id);
+            }
+            "session-ignore" => {
+                self.session_focused.remove(id);
+                self.session_ignored.insert(id.to_string());
+            }
+            "session-unignore" => {
+                self.session_ignored.remove(id);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn clear_spikes(&mut self) {
+        for seg in &mut self.segments {
+            seg.spikes.clear();
+            for app in seg.apps.values_mut() {
+                app.spike_count = 0;
+            }
+        }
+    }
+
     pub fn active_secs(&self) -> f64 {
         self.segments.iter().map(|s| s.active_secs).sum()
     }
 
     pub fn merged_battery(&self) -> BatterySummary {
+        let all: Vec<usize> = (0..self.segments.len()).collect();
+        self.merged_battery_of(&all)
+    }
+
+    fn merged_battery_of(&self, indices: &[usize]) -> BatterySummary {
         let mut out = BatterySummary::default();
-        for seg in &self.segments {
-            out.merge_from(&seg.battery);
+        let mut prev = None;
+        for &idx in indices {
+            let Some(seg) = self.segments.get(idx) else {
+                continue;
+            };
+            // Between parts that don't follow each other, anything may have happened.
+            let follows = prev.is_some_and(|p: usize| p + 1 == idx);
+            out.merge_from(&seg.battery, follows && seg.cut_reason == "sleep");
+            prev = Some(idx);
         }
         out
     }
@@ -841,7 +876,6 @@ impl Session {
         let mut active = 0.0;
         let mut apps: BTreeMap<String, AppMetrics> = BTreeMap::new();
         let mut spikes = Vec::new();
-        let mut bat = BatterySummary::default();
         for &idx in indices {
             let Some(seg) = self.segments.get(idx) else {
                 continue;
@@ -853,9 +887,8 @@ impl Session {
                     .or_insert_with(|| app.clone());
             }
             spikes.extend(seg.spikes.iter().cloned());
-            bat.merge_from(&seg.battery);
         }
-        (active, apps, spikes, bat)
+        (active, apps, spikes, self.merged_battery_of(indices))
     }
 
     pub fn to_json(&self) -> Value {
@@ -870,6 +903,26 @@ impl Session {
             ("end_ts", Value::Num(self.end_ts as f64)),
             ("until_ts", Value::Num(self.until_ts as f64)),
             ("has_battery", Value::Bool(self.has_battery)),
+            (
+                "session_focused",
+                Value::Arr(
+                    self.session_focused
+                        .iter()
+                        .cloned()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            ),
+            (
+                "session_ignored",
+                Value::Arr(
+                    self.session_ignored
+                        .iter()
+                        .cloned()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            ),
             ("active_secs", Value::Num(round1(self.active_secs()))),
             (
                 "segments",
@@ -884,6 +937,16 @@ impl Session {
             .and_then(Value::as_arr)
             .map(|a| a.iter().filter_map(Segment::from_json).collect())
             .unwrap_or_default();
+        let set_of = |key: &str| -> BTreeSet<String> {
+            v.get(key)
+                .and_then(Value::as_arr)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Some(Self {
             id: v.get("id")?.as_str()?.to_string(),
             label: v
@@ -909,6 +972,8 @@ impl Session {
                 .get("has_battery")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            session_focused: set_of("session_focused"),
+            session_ignored: set_of("session_ignored"),
             segments,
         })
     }
@@ -1063,6 +1128,19 @@ impl Default for Rules {
 }
 
 impl Rules {
+    /// Merge session-scoped Focus/Ignore rules on top of persistent rules for an active session.
+    pub fn with_session(&self, session: &Session) -> Rules {
+        let mut eff = self.clone();
+        for id in &session.session_focused {
+            eff.focused.insert(id.clone());
+        }
+        for id in &session.session_ignored {
+            eff.ignored.insert(id.clone());
+            eff.focused.remove(id);
+        }
+        eff
+    }
+
     pub fn to_json(&self) -> Value {
         let mut seen = BTreeMap::new();
         for (k, v) in &self.seen_names {

@@ -15,11 +15,12 @@ ColumnLayout {
     required property bool expanded
     property int normalMs: 2000
     property int focusMs: 500
+    property bool recording: true
 
     signal toggleExpanded(string appId)
     signal pinToggled(string appId, bool pin)
-    signal focusToggled(string appId, bool focus)
-    signal ignoreToggled(string appId, bool ignore)
+    // rule: "focus" or "ignore". ctrl: for good instead of this session.
+    signal ruleClicked(string rule, string appId, string name, bool ctrl)
 
     readonly property bool isSystemGroup: root.app.kind === "system_group"
     property bool showAllSysMembers: false
@@ -59,18 +60,11 @@ ColumnLayout {
     onShowAllSysMembersChanged: syncSysMembers()
     Component.onCompleted: syncSysMembers()
 
-    function focusTipFor(focused) {
-        const fSec = (focusMs / 1000).toFixed(focusMs % 1000 === 0 ? 0 : (focusMs % 100 === 0 ? 1 : 2))
-        const nSec = (normalMs / 1000).toFixed(normalMs % 1000 === 0 ? 0 : 1)
-        if (focused) {
-            return "Focused: checked every " + fSec + " s (instead of " + nSec
-                + " s) with top threads, all-thread context switches, open file count, GPU engines, and child processes.\nClick to return to normal monitoring."
-        }
-        return "Focus on this app: check it every " + fSec + " s (instead of " + nSec
-            + " s) and also record its busiest threads, all-thread context switches, open file count, GPU engines (3D / video), and child processes. Also pins it to the top."
+    function stateOf(a) {
+        return { focused: !!a._focused, focusedAlways: !!a._focusedAlways, ignored: !!a._ignored, ignoredAlways: !!a._ignoredAlways }
     }
-
-    readonly property string focusTip: focusTipFor(!!root.app._focused)
+    // Focus changes how an app is measured, so without a recording there is nothing to start.
+    function canFocus(a) { return recording || !!a._focusedAlways }
 
     Layout.fillWidth: true
     spacing: K.Units.smallSpacing
@@ -215,29 +209,21 @@ ColumnLayout {
                 QQC2.ToolTip.delay: K.Units.toolTipDelay
             }
 
-            C.ToolButton {
-                visible: !root.isSystemGroup
+            RuleButton {
+                visible: !root.isSystemGroup && root.canFocus(root.app)
                 icon.name: "zoom-in-symbolic"
                 down: pressed || !!root.app._focused
                 opacity: root.app._focused ? 1.0 : 0.65
-                onClicked: root.focusToggled(root.app.id, !root.app._focused)
-                QQC2.ToolTip.text: root.focusTip
-                QQC2.ToolTip.visible: hovered
-                QQC2.ToolTip.delay: K.Units.toolTipDelay
+                tip: Logic.focusTip(root.stateOf(root.app), root.focusMs, root.normalMs)
+                onChosen: always => root.ruleClicked("focus", root.app.id, root.app.name, always)
             }
 
-            C.ToolButton {
+            RuleButton {
                 icon.name: root.app._ignored ? "view-visible" : "view-hidden"
                 down: pressed || !!root.app._ignored
                 opacity: root.app._ignored ? 1.0 : 0.65
-                onClicked: root.ignoreToggled(root.app.id, !root.app._ignored)
-                QQC2.ToolTip.text: root.app._ignored
-                    ? "Ignored — click to show again"
-                    : (root.isSystemGroup
-                        ? "Ignore System: hide system services from the list and skip their spikes & trends"
-                        : "Ignore: hide from the list and skip spike alerts for this app")
-                QQC2.ToolTip.visible: hovered
-                QQC2.ToolTip.delay: K.Units.toolTipDelay
+                tip: Logic.ignoreTip(root.stateOf(root.app))
+                onChosen: always => root.ruleClicked("ignore", root.app.id, root.app.name, always)
             }
         }
 
@@ -255,18 +241,35 @@ ColumnLayout {
                     icon.name: "pin"
                     onTriggered: root.pinToggled(root.app.id, !root.app._pinned)
                 }
+                C.MenuSeparator {}
                 C.MenuItem {
-                    visible: !root.isSystemGroup
-                    text: root.app._focused ? "Stop focusing" : "Focus (faster + threads/files/GPU)"
+                    visible: !root.isSystemGroup && root.canFocus(root.app)
+                    height: visible ? implicitHeight : 0
+                    text: root.app._focused ? "Stop focusing" : "Focus for this session"
                     icon.name: "zoom-in-symbolic"
-                    onTriggered: root.focusToggled(root.app.id, !root.app._focused)
+                    onTriggered: root.ruleClicked("focus", root.app.id, root.app.name, false)
+                }
+                C.MenuItem {
+                    visible: !root.isSystemGroup && root.canFocus(root.app) && !root.app._focusedAlways
+                    height: visible ? implicitHeight : 0
+                    text: "Always focus"
+                    icon.name: "zoom-in-symbolic"
+                    onTriggered: root.ruleClicked("focus", root.app.id, root.app.name, true)
                 }
                 C.MenuSeparator {}
                 C.MenuItem {
-                    text: root.app._ignored ? "Stop ignoring" : "Ignore app"
+                    text: root.app._ignored ? "Stop ignoring" : "Ignore for this session"
                     icon.name: root.app._ignored ? "view-visible" : "view-hidden"
-                    onTriggered: root.ignoreToggled(root.app.id, !root.app._ignored)
+                    onTriggered: root.ruleClicked("ignore", root.app.id, root.app.name, false)
                 }
+                C.MenuItem {
+                    visible: !root.app._ignoredAlways
+                    height: visible ? implicitHeight : 0
+                    text: "Always ignore"
+                    icon.name: "view-hidden"
+                    onTriggered: root.ruleClicked("ignore", root.app.id, root.app.name, true)
+                }
+                C.MenuSeparator {}
                 C.MenuItem {
                     text: root.expanded ? "Hide details" : "Show details"
                     icon.name: "help-about-symbolic"
@@ -373,19 +376,18 @@ ColumnLayout {
                             QQC2.ToolTip.text: "Pin " + smem.member.name + " to the top of Apps"
                             QQC2.ToolTip.visible: hovered
                         }
-                        C.ToolButton {
+                        RuleButton {
+                            visible: root.canFocus(smem.member)
                             icon.name: "zoom-in-symbolic"
                             opacity: 0.65
-                            onClicked: root.focusToggled(smem.itemId, true)
-                            QQC2.ToolTip.text: root.focusTipFor(false)
-                            QQC2.ToolTip.visible: hovered
+                            tip: Logic.focusTip(root.stateOf(smem.member), root.focusMs, root.normalMs)
+                            onChosen: always => root.ruleClicked("focus", smem.itemId, smem.member.name, always)
                         }
-                        C.ToolButton {
+                        RuleButton {
                             icon.name: "view-hidden"
                             opacity: 0.65
-                            onClicked: root.ignoreToggled(smem.itemId, true)
-                            QQC2.ToolTip.text: "Ignore " + smem.member.name
-                            QQC2.ToolTip.visible: hovered
+                            tip: Logic.ignoreTip(root.stateOf(smem.member))
+                            onChosen: always => root.ruleClicked("ignore", smem.itemId, smem.member.name, always)
                         }
                     }
                 }

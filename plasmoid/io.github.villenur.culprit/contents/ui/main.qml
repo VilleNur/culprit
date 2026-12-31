@@ -24,23 +24,54 @@ PlasmoidItem {
     property int filterIdx: cfg.defaultFilter
     property int sortIdx: cfg.defaultSort
     property bool showIgnored: false
-    property string lastIgnoredId: ""
-    property string lastIgnoredName: ""
+    // The latest Focus or Ignore click, for the message with Undo: { rule, id, name, how, before }
+    property var lastRule: null
     property bool spikeAttentionActive: false
     property int lastSeenSpikeCount: 0
 
     readonly property var filteredApps: Logic.filterAndSortApps(
-        Backend.apps, Backend.rules, filterIdx, sortIdx, showIgnored
+        Backend.apps, Backend.rules, filterIdx, sortIdx, showIgnored, Backend.session
     )
     readonly property var displayedApps: showMoreApps
         ? filteredApps.slice(0, Math.max(cfg.maxRows * 4, 60))
         : filteredApps.slice(0, cfg.maxRows)
-    readonly property var visibleSpikes: Logic.filterSpikes(Backend.spikes, Backend.rules)
+    readonly property var visibleSpikes: Logic.filterSpikes(Backend.spikes, Backend.rules, Backend.session)
     readonly property var groupedSpikes: Logic.groupSpikesByApp(visibleSpikes)
     readonly property var displayedSpikeGroups: spikeViewMode === 0
         ? (showAllSpikes ? groupedSpikes : groupedSpikes.slice(0, cfg.maxSpikeRows))
         : []
-    readonly property int ignoredCount: (Backend.rules?.ignored || []).length
+    readonly property int ignoredCount: Logic.hiddenCount(Backend.apps, Backend.rules, Backend.session)
+
+    function clickRule(rule, id, name, ctrl) {
+        const st = Logic.ruleState(id, Backend.rules, Backend.session)
+        const how = rule === "focus"
+            ? Logic.nextRule(st.focused, st.focusedAlways, ctrl)
+            : Logic.nextRule(st.ignored, st.ignoredAlways, ctrl)
+        Backend.runRules(Logic.ruleCommands(rule, how), id)
+        if (rule === "ignore" && how !== "off") {
+            if (expandedAppId === id) expandedAppId = ""
+            if (expandedSpikeAppId === id) expandedSpikeAppId = ""
+        }
+        if (how === "off") {
+            lastRule = null
+        } else {
+            lastRule = { rule: rule, id: id, name: name || id, how: how, before: st }
+            ruleTimer.restart()
+        }
+    }
+
+    function makeLastRulePermanent() {
+        const r = lastRule
+        Backend.runRules(Logic.ruleCommands(r.rule, "always"), r.id)
+        lastRule = Object.assign({}, r, { how: "always" })
+        ruleTimer.restart()
+    }
+
+    function undoLastRule() {
+        const r = lastRule
+        lastRule = null
+        Backend.runRules(Logic.undoCommands(r), r.id)
+    }
 
     onVisibleSpikesChanged: {
         const count = visibleSpikes.length
@@ -103,6 +134,8 @@ PlasmoidItem {
     onDisplayedAppsChanged: syncAppsModel()
     onDisplayedSpikeGroupsChanged: syncSpikesModel()
 
+    readonly property double stopsAt: Backend.isRecording ? (Backend.session?.until_ts || 0) : 0
+
     readonly property string monitorStatusLine: {
         if (Backend.error) return Backend.error
         const s = Backend.session
@@ -114,9 +147,8 @@ PlasmoidItem {
                 + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
         }
         if (Backend.isRecording) {
-            const until = s.until_ts > 0 ? (" · until " + Logic.fmtClock(s.until_ts)) : ""
             const lbl = s.label ? (" · " + s.label) : ""
-            return "Recording since " + Logic.fmtClock(s.start_ts) + until + lbl + sleepNote
+            return "Recording since " + Logic.fmtClock(s.start_ts) + lbl + sleepNote
         }
         return "Stopped · Last session " + Logic.fmtDuration(s.active_secs)
             + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
@@ -213,7 +245,7 @@ PlasmoidItem {
         }
     }
     Timer { id: copyTimer; interval: 2200; onTriggered: copyToast.visible = false }
-    Timer { id: undoTimer; interval: 6000; onTriggered: { root.lastIgnoredId = ""; root.lastIgnoredName = "" } }
+    Timer { id: ruleTimer; interval: 8000; onTriggered: root.lastRule = null }
     Timer { id: attentionTimer; interval: 6000; onTriggered: root.spikeAttentionActive = false }
 
     compactRepresentation: MouseArea {
@@ -358,16 +390,17 @@ PlasmoidItem {
 
                 K.InlineMessage {
                     Layout.fillWidth: true
-                    visible: root.lastIgnoredId.length > 0
-                    text: "Ignored " + root.lastIgnoredName
+                    visible: !!root.lastRule
+                    text: Logic.ruleMessage(root.lastRule)
                     actions: [
                         K.Action {
+                            visible: root.lastRule?.how === "session"
+                            text: root.lastRule?.rule === "focus" ? "Always focus" : "Always ignore"
+                            onTriggered: root.makeLastRulePermanent()
+                        },
+                        K.Action {
                             text: "Undo"
-                            onTriggered: {
-                                Backend.setAppRule("unignore", root.lastIgnoredId)
-                                root.lastIgnoredId = ""
-                                root.lastIgnoredName = ""
-                            }
+                            onTriggered: root.undoLastRule()
                         }
                     ]
                 }
@@ -414,41 +447,11 @@ PlasmoidItem {
                                 Layout.preferredWidth: K.Units.iconSizes.smallMedium
                                 Layout.preferredHeight: Layout.preferredWidth
                             }
-                            C.Label { text: "Monitor"; font.weight: Font.DemiBold }
-                            Item { Layout.fillWidth: true }
-
-                            C.ToolButton {
-                                visible: !timeEntry.visible
-                                text: Backend.isRecording && (Backend.session?.until_ts || 0) > 0
-                                    ? Logic.fmtClock(Backend.session.until_ts)
-                                    : "Set a time"
-                                icon.name: "document-edit-symbolic"
-                                onClicked: {
-                                    timeEntry.text = ""
-                                    timeEntry.visible = true
-                                    timeEntry.forceActiveFocus()
-                                }
-                                QQC2.ToolTip.text: "Type when monitoring should stop (hh:mm)"
-                                QQC2.ToolTip.visible: hovered
+                            C.Label {
+                                text: "Monitor"
+                                font.weight: Font.DemiBold
+                                Layout.rightMargin: K.Units.smallSpacing
                             }
-                            C.TextField {
-                                id: timeEntry
-                                readonly property double parsedTs: Logic.nextTimeSec(text, Date.now())
-                                visible: false
-                                placeholderText: "hh:mm"
-                                Layout.preferredWidth: K.Units.gridUnit * 5
-                                color: !text || parsedTs ? K.Theme.textColor : K.Theme.negativeTextColor
-                                onAccepted: {
-                                    if (parsedTs) Backend.startUntil(parsedTs)
-                                    if (parsedTs || !text.trim()) visible = false
-                                }
-                                onActiveFocusChanged: if (!activeFocus) visible = false
-                                Keys.onEscapePressed: visible = false
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
                             C.Button {
                                 Layout.fillWidth: true; Layout.preferredWidth: 1
                                 text: "Off"
@@ -457,19 +460,39 @@ PlasmoidItem {
                             }
                             C.Button {
                                 Layout.fillWidth: true; Layout.preferredWidth: 1
-                                text: "+" + Logic.shortSpan(root.cfg.shortStep)
-                                onClicked: Backend.extendMinutes(root.cfg.shortStep)
-                            }
-                            C.Button {
-                                Layout.fillWidth: true; Layout.preferredWidth: 1
-                                text: "+" + Logic.shortSpan(root.cfg.longStep)
-                                onClicked: Backend.extendMinutes(root.cfg.longStep)
-                            }
-                            C.Button {
-                                Layout.fillWidth: true; Layout.preferredWidth: 1
                                 text: "On"
-                                down: pressed || (Backend.isRecording && (Backend.session?.until_ts || 0) === 0)
+                                down: pressed || (Backend.isRecording && !root.stopsAt)
                                 onClicked: Backend.startOpen()
+                            }
+                            C.Button {
+                                visible: !timeEntry.visible
+                                Layout.fillWidth: true; Layout.preferredWidth: 1.4
+                                text: root.stopsAt ? ("Until " + Logic.fmtClock(root.stopsAt)) : "Set time"
+                                down: pressed || root.stopsAt > 0
+                                onClicked: {
+                                    timeEntry.text = ""
+                                    timeEntry.visible = true
+                                    timeEntry.forceActiveFocus()
+                                }
+                                QQC2.ToolTip.text: "Record until a time (15:30) or for a while (30m, 2h)"
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.delay: K.Units.toolTipDelay
+                            }
+                            C.TextField {
+                                id: timeEntry
+                                readonly property double parsedTs: Logic.nextTimeSec(text, Date.now())
+                                visible: false
+                                placeholderText: "15:30 or 2h"
+                                Layout.fillWidth: true; Layout.preferredWidth: 1.4
+                                color: !text || parsedTs ? K.Theme.textColor : K.Theme.negativeTextColor
+                                onAccepted: {
+                                    // Read the time again: the field may have been open for a while.
+                                    const ts = Logic.nextTimeSec(text, Date.now())
+                                    if (ts) Backend.startUntil(ts)
+                                    if (ts || !text.trim()) visible = false
+                                }
+                                onActiveFocusChanged: if (!activeFocus) visible = false
+                                Keys.onEscapePressed: visible = false
                             }
                         }
 
@@ -684,25 +707,20 @@ PlasmoidItem {
                                         }
                                     }
 
-                                    C.ToolButton {
+                                    RuleButton {
+                                        readonly property var st: Logic.ruleState(sgrp.itemId, Backend.rules, Backend.session)
+                                        visible: Backend.isRecording || st.focusedAlways
                                         icon.name: "zoom-in-symbolic"
-                                        opacity: 0.78
-                                        onClicked: Backend.setAppRule("focus", sgrp.itemId)
-                                        QQC2.ToolTip.text: "Focus on " + sgrp.grp.app_name + " (faster sampling + threads, open files, GPU engines)"
-                                        QQC2.ToolTip.visible: hovered
+                                        down: pressed || st.focused
+                                        opacity: st.focused ? 1.0 : 0.72
+                                        tip: Logic.focusTip(st, Backend.rules.focus_ms, Backend.rules.normal_ms)
+                                        onChosen: always => root.clickRule("focus", sgrp.itemId, sgrp.grp.app_name, always)
                                     }
-                                    C.ToolButton {
+                                    RuleButton {
                                         icon.name: "view-hidden"
                                         opacity: 0.72
-                                        onClicked: {
-                                            if (root.expandedSpikeAppId === sgrp.itemId) root.expandedSpikeAppId = ""
-                                            Backend.setAppRule("ignore", sgrp.itemId)
-                                            root.lastIgnoredId = sgrp.itemId
-                                            root.lastIgnoredName = sgrp.grp.app_name
-                                            undoTimer.restart()
-                                        }
-                                        QQC2.ToolTip.text: "Ignore " + sgrp.grp.app_name + " (hide from lists and skip its spikes)"
-                                        QQC2.ToolTip.visible: hovered
+                                        tip: Logic.ignoreTip({ ignored: false })
+                                        onChosen: always => root.clickRule("ignore", sgrp.itemId, sgrp.grp.app_name, always)
                                     }
                                 }
 
@@ -763,12 +781,14 @@ PlasmoidItem {
                                         + " (" + Math.round(modelData.duration_secs) + " s"
                                         + (modelData.kind === "anomaly" ? ", sudden" : "") + ")"
                                 }
-                                C.ToolButton {
+                                RuleButton {
+                                    readonly property var st: Logic.ruleState(modelData.app_id, Backend.rules, Backend.session)
+                                    visible: Backend.isRecording || st.focusedAlways
                                     icon.name: "zoom-in-symbolic"
-                                    opacity: 0.78
-                                    onClicked: Backend.setAppRule("focus", modelData.app_id)
-                                    QQC2.ToolTip.text: "Focus on " + modelData.app_name
-                                    QQC2.ToolTip.visible: hovered
+                                    down: pressed || st.focused
+                                    opacity: st.focused ? 1.0 : 0.72
+                                    tip: Logic.focusTip(st, Backend.rules.focus_ms, Backend.rules.normal_ms)
+                                    onChosen: always => root.clickRule("focus", modelData.app_id, modelData.app_name, always)
                                 }
                             }
                         }
@@ -805,7 +825,7 @@ PlasmoidItem {
                             Item { Layout.fillWidth: true }
 
                             C.ComboBox {
-                                model: ["Apps", "All", "Pinned", "Focused", "OpenDeck", "System"]
+                                model: ["Grouped", "Individual", "Pinned", "Focused", "OpenDeck", "System"]
                                 currentIndex: root.filterIdx
                                 onActivated: { root.filterIdx = currentIndex; root.showMoreApps = false }
                                 Layout.preferredWidth: K.Units.gridUnit * 6
@@ -843,16 +863,8 @@ PlasmoidItem {
                                 focusMs: Backend.rules?.focus_ms || 500
                                 onToggleExpanded: id => root.expandedAppId = (root.expandedAppId === id ? "" : id)
                                 onPinToggled: (id, pin) => Backend.setAppRule(pin ? "pin" : "unpin", id)
-                                onFocusToggled: (id, foc) => Backend.setAppRule(foc ? "focus" : "unfocus", id)
-                                onIgnoreToggled: (id, ign) => {
-                                    if (ign && root.expandedAppId === id) root.expandedAppId = ""
-                                    Backend.setAppRule(ign ? "ignore" : "unignore", id)
-                                    if (ign) {
-                                        root.lastIgnoredId = id
-                                        root.lastIgnoredName = entry.name || id
-                                        undoTimer.restart()
-                                    }
-                                }
+                                recording: Backend.isRecording
+                                onRuleClicked: (rule, id, name, ctrl) => root.clickRule(rule, id, name, ctrl)
                             }
                         }
 

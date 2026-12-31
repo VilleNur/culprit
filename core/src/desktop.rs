@@ -353,23 +353,34 @@ pub fn extract_wine_exe(cmdline: &[String]) -> Option<String> {
                 .or_else(|| fname.strip_suffix(".EXE"))
                 .unwrap_or(fname);
             let sl = stem.to_lowercase();
-            if !matches!(
+            let helper = matches!(
                 sl.as_str(),
                 "start"
+                    | "cmd"
                     | "explorer"
                     | "services"
                     | "winedevice"
+                    | "wineboot"
+                    | "winemenubuilder"
+                    | "winecfg"
                     | "plugplay"
                     | "svchost"
                     | "rpcss"
+                    | "rundll32"
+                    | "regsvr32"
+                    | "msiexec"
                     | "conhost"
                     | "tabtip"
+                    | "xalia"
                     | "steam"
                     | "steamwebhelper"
                     | "iscriptevaluator"
                     | "vcredist_x64"
                     | "dxsetup"
-            ) {
+            ) || sl.contains("crashhandler")
+                || sl.contains("crashpad")
+                || sl.contains("crashreport");
+            if !helper {
                 return Some(stem.to_string());
             }
         }
@@ -547,39 +558,9 @@ fn normalize_key(comm: &str, exe_name: &str, cmdline: &[String]) -> String {
         return stem;
     }
 
-    // Script runtimes (python / node / ruby / perl): use the script's filename if informative,
-    // NEVER deriving an app name from inline code passed after `-c`, `-e`, or `-m` (blocker #5).
-    if matches!(
-        exe_l.as_str(),
-        "python" | "python3" | "node" | "nodejs" | "ruby" | "perl"
-    ) || exe_l.starts_with("python3.")
-    {
-        let mut skip_next = false;
-        for arg in cmdline.iter().skip(1) {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if matches!(arg.as_str(), "-c" | "-e" | "-m" | "--eval" | "-p" | "-r") {
-                // Inline code or module flag: never turn inline code into an app name.
-                if matches!(arg.as_str(), "-c" | "-e" | "--eval") {
-                    break;
-                }
-                skip_next = true;
-                continue;
-            }
-            if arg.starts_with('-') {
-                continue;
-            }
-            if let Some(fname) = Path::new(arg).file_stem().and_then(|s| s.to_str())
-                && !fname.is_empty()
-                && fname != "__main__"
-                && fname != "index"
-            {
-                return fname.to_string();
-            }
-            break;
-        }
+    // Script runtimes: use the script's filename or the module's name, never inline code.
+    if let Some(name) = script_name(&exe_l, cmdline) {
+        return name;
     }
 
     // Browser helper threads/processes keep their exe name instead of `Web Content`.
@@ -644,6 +625,66 @@ fn normalize_key(comm: &str, exe_name: &str, cmdline: &[String]) -> String {
             .to_string();
     }
     "unknown".to_string()
+}
+
+/// Name of the script or module that python, node, ruby or perl runs. None when there isn't one,
+/// or when the code itself is on the command line: that may hold private text.
+fn script_name(exe: &str, cmdline: &[String]) -> Option<String> {
+    let python = exe == "python" || exe.starts_with("python3");
+    if !python && !matches!(exe, "node" | "nodejs" | "ruby" | "perl") {
+        return None;
+    }
+    let mut args = cmdline.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(long) = arg.strip_prefix("--") {
+            if long.starts_with("eval") || long.starts_with("print") {
+                return None;
+            }
+            if matches!(long, "require" | "import" | "loader" | "env-file") {
+                args.next();
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-') {
+            if short.is_empty() {
+                return None; // the code comes from standard input
+            }
+            if !python {
+                // Options can be joined, like `perl -ne CODE` or `node -pe CODE`.
+                let node = exe.starts_with("node");
+                if short.contains(['e', 'E']) || (node && short.contains('p')) {
+                    return None;
+                }
+                if matches!(short, "r" | "I" | "C") {
+                    args.next();
+                }
+                continue;
+            }
+            for (i, c) in short.char_indices() {
+                let rest = &short[i + 1..];
+                match c {
+                    'c' => return None,
+                    'm' if rest.is_empty() => return args.next().cloned(),
+                    'm' => return Some(rest.to_string()),
+                    // These take a value, joined or as the next word.
+                    'W' | 'X' => {
+                        if rest.is_empty() {
+                            args.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        return Path::new(arg)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|n| !n.is_empty() && *n != "__main__" && *n != "index")
+            .map(String::from);
+    }
+    None
 }
 
 fn known_alias(key: &str) -> Option<(&'static str, &'static str, &'static str, AppKind)> {
@@ -854,6 +895,48 @@ mod tests {
         );
         assert_eq!(inline_py.id, "app:python3");
         assert!(!inline_py.name.contains("secret"));
+
+        for (cmd, name) in [
+            (vec!["perl", "-ne", "secret()"], "Perl"),
+            (vec!["python3", "-Bc", "secret()"], "Python3"),
+            (vec!["node", "-pe", "secret()"], "Node"),
+            (vec!["node", "--eval=secret()"], "Node"),
+            (vec!["ruby", "-W0", "-e", "secret()"], "Ruby"),
+            (vec!["python3", "-", "secret"], "Python3"),
+            (vec!["python3", "-m", "http.server", "8000"], "Http.server"),
+            (vec!["python3", "-Bmmytool", "8000"], "Mytool"),
+            (
+                vec!["python3", "-W", "ignore", "-u", "/x/runner.py"],
+                "Runner",
+            ),
+            (vec!["node", "-r", "/x/hook.js", "/x/bot.js"], "Bot"),
+        ] {
+            let exe = Path::new("/usr/bin").join(cmd[0]);
+            let args: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+            let r = resolve_app(
+                cmd[0],
+                1000,
+                Some(&exe),
+                None,
+                &args,
+                None,
+                None,
+                false,
+                &od,
+                &desk,
+            );
+            assert_eq!(r.name, name, "{cmd:?}");
+        }
+        for helper in [
+            "rundll32",
+            "wineboot",
+            "xalia",
+            "UnityCrashHandler64",
+            "CrashReportClient",
+        ] {
+            let args = [format!("C:\\windows\\{helper}.exe")];
+            assert_eq!(extract_wine_exe(&args), None, "{helper}");
+        }
 
         // .desktop file with Exec=python3 must NOT index "python3" (bug #14)
         let tmp = std::env::temp_dir().join("culprit-desk-test");

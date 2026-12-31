@@ -4,7 +4,7 @@ What Culprit is for and why it is designed this way, so any part can be cleanly 
 
 ## Goal
 
-A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (AMD GPU) and a laptop (Intel `xe` iGPU + battery) that sits completely idle until started, surfaces long-term app & OpenDeck plugin usage for optimization, and catches sudden culprits while keeping its own CPU cost under 3% of a single core.
+A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (AMD GPU) and a laptop (Intel `xe` iGPU + battery) that sits completely idle until started, surfaces long-term app & OpenDeck plugin usage for optimization, and catches sudden culprits while keeping its own CPU cost under 3% of a single core (without Focus).
 
 ## Key decisions
 
@@ -17,11 +17,18 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | Queued `ctl/` directory + locked `rules.json` (`rules.lock`) + separate `seen.json` | Eliminates lost clicks on rapid Pin/Focus/Ignore toggles and prevents collector writes from clobbering user settings |
 | Adaptive `active.json` save cadence (`--ui-open`) + file-count `history_count` | Writes `active.json` every 2 s while the pop-up is open and every 30 s while closed (cutting background SSD writes ~15x), and counts `sessions/*.json` without parsing every file |
 | Strictly sleep-safe by default; two-step unlock + `PR_SET_PDEATHSIG` for `inhibit_sleep` | Prevents accidentally blocking sleep on a laptop; if enabled, `systemd-inhibit` dies automatically via `PR_SET_PDEATHSIG(SIGTERM)` if the collector ever crashes |
-| Fast `VmRSS` + periodic `smaps_rollup` PSS + cached `drm_pids` discovery | Reading `smaps_rollup` and every PID's `fdinfo` on every tick took ~22% of a core; caching PSS (60 s refresh + focused apps) and known DRM PIDs (30 s discovery + focused/new PIDs) drops Culprit's own cost under 3% of one core, and Culprit shows its own usage instead of hiding itself |
+| Slow readings on a timer per process: PSS (`smaps_rollup`) and the search for graphics files | Reading both for every process on every tick took ~22% of a core. Each process gets them on first sight, 5 s later, then every 60 s (PSS, 5 s with Focus) and 30 s (search). One shared timer was wrong: ticks that read only the focused apps used up everyone's turn. PSS is scaled with VmRSS in between |
+| Remember which open files are graphics clients (`DrmState.files`), one per client | Reading every `fdinfo` file of ~70 known processes every 2 s was half of the total cost (4.4% of a core, now 2.0%). When a remembered file is closed or belongs to something else, all files are checked again at once |
+| Graphics counters per client, with the time of the reading and of the last full search | One total per process gave a client found 30 s late all its use in one tick: a steady 5% showed as a 50% peak and a false spike. Now it is spread over the time since the last search. More use than fits in that time means an old client handed over by another process: only a starting point |
+| Counters that weren't read are unknown, never 0; main-thread and all-thread switches are never compared | Otherwise the first real reading counts the whole life of the process (gigabytes of disk use, or 375,000 switches/s after a click on Focus) |
 | Real AMD `amdgpu`, Intel `i915`, and Intel `xe` DRM `fdinfo` | Parses `drm-engine-*` on AMD/i915 and `drm-cycles-*` / `drm-total-cycles-*` + `drm-engine-capacity-*` on Intel `xe`; labels combined video engines as `video` (RX 7000 reports decode under enc); exposes `drm-resident-gtt` as shared GPU memory on iGPUs; treats unread DRM as `None` (unknown) rather than 0 |
-| Live spike reporting + `starttime` burst capture + `live_keys` pruning | Spikes report once when `min_secs` is reached, update peak/duration in place while active, and close when the app exits; `cut_segment` respects `min_secs`; newly started processes (`starttime >= prev_boottime`) count from 0 ticks; `prev_procs` is pruned via `live_keys` even in `focus_only` mode |
-| 3-layer grouping: OpenDeck `.sdPlugin` (exe or OpenDeck descent only) → systemd cgroup (Proton `.exe` preference, no interpreter `.desktop` indexing) → desktop/exe | Prevents unrelated editors with `.sdPlugin` in cwd/args from matching a plugin, names Proton games by their real `.exe` rather than `python3`, never derives app names from inline `-c`/`-e` code, and rolls OS plumbing into one alert-highlighting `System` row |
-| Per-part active battery drain + on-battery-only energy share | Excludes sleep drain from active drain (shown separately) and bases app battery share strictly on work done while discharging |
+| Live spike reporting + `starttime` burst capture + `live_keys` pruning | Spikes report once when `min_secs` is reached, update peak/duration in place while active, and close when the app exits; `cut_segment` respects `min_secs`; processes started after the previous **full** scan count from 0 (with the previous tick, everything started between two full scans was lost while an app was focused); *Clear* also forgets a spike still going on; `prev_procs` is pruned via `live_keys` even in `focus_only` mode |
+| 3-layer grouping: OpenDeck `.sdPlugin` (exe or OpenDeck descent only) → systemd cgroup (Proton `.exe` preference, no interpreter `.desktop` indexing) → desktop/exe | Prevents unrelated editors with `.sdPlugin` in cwd/args from matching a plugin, names Proton games by their real `.exe` rather than `python3`, never derives app names from inline code, also in joined options such as `perl -ne`, and rolls OS plumbing into one alert-highlighting `System` row |
+| Per-part active battery drain + on-battery-only energy share | Counts drops only while discharging, so charging in between hides nothing. Sleep drain is shown separately and counted only between two adjacent parts with a sleep between them. Bases app battery share strictly on work done while discharging |
+| Focus and Ignore for one session (click) or for good (Ctrl+click); Pin always for good | Focus is for looking into one run, and an accidental Ignore shouldn't hide an app forever. A pin is what makes trends work, so it stays. The session's own rules are saved in the session (`session_focused`, `session_ignored`); a message with *Always* and *Undo* tells about it at the first click. Trends follow only the permanent rules |
+| One Monitor row: *Off*, *On*, *Set time* | *Set time* takes `15:30` or `30m`/`2h`, which made the two `+15 min`/`+1 h` buttons and their two settings unnecessary |
+| Views *Grouped* and *Individual* | They were *Apps* and *All*, but the first one shows plugins and System too |
+| Seen apps are forgotten after `forget_inactive_days` (30), with a control command for a running collector | The collector has its own list and would write removed apps back. Names kept in `rules.json` by early versions are moved to `seen.json` and dated once |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
 | Report redaction of `$USER`, hostname, and `$HOME` | Strips obvious local identifiers from copied reports while clearly asking users to review app names and labels before sharing |
 
@@ -34,6 +41,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 - `core/src/sensors.rs` — Injectable `/proc` & `/sys` reader (CPU, cached PSS/RSS, AMD/i915/xe DRM `fdinfo`, I/O, main-thread vs all-thread context switches, focused threads/FDs, laptop battery, `plasmashell` PID, `ppid` OpenDeck ancestry)
 - `core/src/session.rs` — Persistent per-process baselines, `xe` cycle deltas, live spike tracker, segment cutting, multi-session comparison, trends, redacted reports
 - `core/src/storage.rs` — Atomic `0700`/`0600` persistence under `~/.local/state/culprit/`, POSIX `flock` locking, `ctl/` queue, `seen.json`, UI heartbeat, history pruning
+- `core/src/measure_tests.rs` — tests of the whole chain with a made-up `/proc`: one for each measuring error found so far
 - `core/src/collector.rs` — Exclusive-locked adaptive sampling daemon loop, child reaping for `notify-send`, `PR_SET_PDEATHSIG` sleep inhibitor, adaptive `active.json` flushing
 - `core/src/main.rs` — CLI powering both the Plasma widget and terminal use
 - `plasmoid/io.github.villenur.culprit/` — KDE Plasma 6 QML widget (`Backend`, `CulpritIcon`, `StripTimeline`, `AppRow`, `HistoryView`, 5 KCM config pages)
@@ -42,6 +50,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 
 1. `cd core && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --all-targets --locked`
 2. `/usr/lib/qt6/bin/qmllint -I /usr/lib/qt6/qml plasmoid/io.github.villenur.culprit/contents/ui/*.qml`
-3. `QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input tests/tst_logic.qml`
+3. `QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input tests`, and `tests/tst_controls.qml` again with `LC_NUMERIC=fi_FI.UTF-8`
 4. `bash -n install.sh uninstall.sh docs/make-picture.sh && ./install.sh --dry-run`
-5. Live 10 s smoke test in a temporary `CULPRIT_STATE_DIR=/tmp/...` (never `~/.local/state/culprit`) confirming Culprit's own CPU stays under 3% of a core.
+5. Live 10 s smoke test in a temporary `CULPRIT_STATE_DIR=/tmp/...` (never `~/.local/state/culprit`) for the program, 60 s for its cost (about 2% of a core without Focus; Focus: 2% for 22 processes, 8% for 74). Name the test binary exactly `culprit`, or it won't recognise itself in the list.
+6. Still to do on a real laptop: a session on battery with a video playing and one sleep in the middle.

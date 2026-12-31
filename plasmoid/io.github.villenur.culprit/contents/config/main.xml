@@ -16,8 +16,6 @@
     <entry name="maxRows" type="Int"><default>12</default></entry>
     <entry name="spikeViewMode" type="Int"><default>0</default></entry>
     <entry name="maxSpikeRows" type="Int"><default>4</default></entry>
-    <entry name="shortStep" type="Int"><default>15</default></entry>
-    <entry name="longStep" type="Int"><default>60</default></entry>
     <entry name="showBatteryRow" type="Bool"><default>true</default></entry>
   </group>
 </kcfg>

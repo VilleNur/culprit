@@ -3,6 +3,8 @@
 mod collector;
 mod desktop;
 mod json;
+#[cfg(test)]
+mod measure_tests;
 mod model;
 mod opendeck;
 mod sensors;
@@ -64,17 +66,21 @@ fn print_help() {
         "Culprit — quiet, on-demand app resource, OpenDeck plugin, and spike monitor
 
 USAGE:
-  culprit status [--session <ID>] [--segment <N>] [--ui-open] [--json]
+  culprit status [--session <ID>] [--segment <PARTS>] [--ui-open] [--json]
   culprit start [--for <MIN>] [--until <TS>] [--persistent|--widget-only] [--inhibit-sleep] [--label <TEXT>]
   culprit extend <MIN>
   culprit stop | reset | clear-spikes
   culprit rules get | pin <ID> | unpin <ID> | focus <ID> | unfocus <ID> | ignore <ID> | unignore <ID> | forget <ID> | prune
+  culprit rules session-focus <ID> | session-unfocus <ID> | session-ignore <ID> | session-unignore <ID>
   culprit rules set <KEY> <VALUE>
   culprit history list | show <ID> | keep <ID> | unkeep <ID> | label <ID> <TEXT> | delete <ID> | prune [--json]
   culprit compare <BASE_ID> <ID1> [ID2 ...] [--json]
   culprit trends [--app <ID>] [--json]
-  culprit report [--session <ID>] [--segment <N>]
-  culprit plugins [--json]"
+  culprit report [--session <ID>] [--segment <PARTS>]
+  culprit plugins [--json]
+
+A session rule lasts for the current session, the others until you change them.
+PARTS are counted from 0: one (2), several (0,2) or a range (0-3)."
     );
 }
 
@@ -158,9 +164,10 @@ fn build_status_json(
     let mut view_active_secs = 0.0;
 
     if let Some(s) = session {
-        let ignore_sys = rules.ignored.contains("group:system");
+        let eff_rules = rules.with_session(s);
+        let ignore_sys = eff_rules.ignored.contains("group:system");
         let is_spike_visible = |sp: &model::SpikeEvent| -> bool {
-            !rules.ignored.contains(&sp.app_id)
+            !eff_rules.ignored.contains(&sp.app_id)
                 && !(ignore_sys && sp.app_kind == model::AppKind::System)
         };
         let segs_meta: Vec<Value> = s
@@ -237,6 +244,14 @@ fn build_status_json(
             ("start_ts", Value::Num(s.start_ts as f64)),
             ("end_ts", Value::Num(s.end_ts as f64)),
             ("until_ts", Value::Num(s.until_ts as f64)),
+            (
+                "session_focused",
+                Value::Arr(s.session_focused.iter().cloned().map(Value::Str).collect()),
+            ),
+            (
+                "session_ignored",
+                Value::Arr(s.session_ignored.iter().cloned().map(Value::Str).collect()),
+            ),
             ("active_secs", Value::Num(round1(s.active_secs()))),
             ("segment_count", Value::Num(s.segments.len() as f64)),
         ]);
@@ -456,12 +471,7 @@ fn cmd_clear_spikes(store: &Store) -> Result<(), String> {
     if store.read_collector_pid().is_some() {
         store.send_control("clear_spikes", None)?;
     } else if let Some(mut sess) = store.load_active() {
-        for seg in &mut sess.segments {
-            seg.spikes.clear();
-            for app in seg.apps.values_mut() {
-                app.spike_count = 0;
-            }
-        }
+        sess.clear_spikes();
         store.save_active(&sess)?;
     }
     Ok(())
@@ -488,6 +498,10 @@ fn cmd_rules(store: &Store, args: &[String]) -> Result<(), String> {
     if sub == "prune" {
         let rules = store.load_rules();
         let removed = store.prune_seen(&rules, now_unix());
+        // A running collector has its own list and would write the removed apps back.
+        if store.read_collector_pid().is_some() {
+            store.send_control("prune_seen", None)?;
+        }
         if want_json {
             println!(
                 "{}",
@@ -497,6 +511,13 @@ fn cmd_rules(store: &Store, args: &[String]) -> Result<(), String> {
             println!("Removed {removed} inactive app(s).");
         }
         return Ok(());
+    }
+
+    if sub.starts_with("session-") {
+        let id = args
+            .get(1)
+            .ok_or_else(|| format!("usage: culprit rules {sub} <ID> [--session <ID>]"))?;
+        return cmd_session_rule(store, sub, id, arg_value(args, "--session"));
     }
 
     let forget_id = if sub == "forget" {
@@ -564,11 +585,60 @@ fn cmd_rules(store: &Store, args: &[String]) -> Result<(), String> {
 
     if let Some(id) = forget_id {
         store.forget_seen(&id);
+        if store.read_collector_pid().is_some() {
+            store.send_control("forget_seen", Some(&id))?;
+        }
+    }
+    // A permanent change also replaces the choice made for the current session.
+    if let Some(id) = args.get(1) {
+        let undo: &[&str] = match sub {
+            "unfocus" => &["session-unfocus"],
+            "unignore" | "pin" => &["session-unignore"],
+            "focus" | "ignore" | "forget" => &["session-unfocus", "session-unignore"],
+            _ => &[],
+        };
+        for action in undo {
+            cmd_session_rule(store, action, id, None)?;
+        }
     }
     if store.read_collector_pid().is_some() {
         let _ = store.send_control("reload_rules", None);
     }
     Ok(())
+}
+
+/// Focus or Ignore for one session: the current one, or a saved one with `saved_id`.
+fn cmd_session_rule(
+    store: &Store,
+    action: &str,
+    id: &str,
+    saved_id: Option<&str>,
+) -> Result<(), String> {
+    if let Some(sid) = saved_id
+        && store.load_active().is_none_or(|a| a.id != sid)
+    {
+        let mut saved = store
+            .load_session(sid)
+            .ok_or_else(|| format!("session '{sid}' not found"))?;
+        if !saved.apply_rule(action, id) {
+            return Err(format!("unknown rules subcommand '{action}'"));
+        }
+        return store.save_history(&saved);
+    }
+    let Some(mut current) = store.load_active() else {
+        return Ok(());
+    };
+    let before = current.clone();
+    if !current.apply_rule(action, id) {
+        return Err(format!("unknown rules subcommand '{action}'"));
+    }
+    if store.read_collector_pid().is_some() {
+        store.send_control(action, Some(id))
+    } else if current != before {
+        store.save_active(&current)
+    } else {
+        Ok(())
+    }
 }
 
 fn apply_rule_setting(rules: &mut Rules, key: &str, val: &str) -> Result<(), String> {

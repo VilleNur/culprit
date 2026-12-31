@@ -14,7 +14,7 @@ use crate::model::{Segment, Session, SpikeEvent};
 use crate::opendeck::OpenDeckCatalog;
 use crate::sensors::{SensorReader, SysRoot};
 use crate::session::{SessionEngine, build_trend_points};
-use crate::storage::{Store, make_session_id, now_unix};
+use crate::storage::{Store, forget_inactive, make_session_id, now_unix};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -169,6 +169,8 @@ pub fn run_collector(
         end_ts: now,
         until_ts,
         has_battery: reader.has_battery(),
+        session_focused: std::collections::BTreeSet::new(),
+        session_ignored: std::collections::BTreeSet::new(),
         segments: vec![Segment::new(0, now, "start")],
     };
 
@@ -225,19 +227,29 @@ pub fn run_collector(
                     last_save = Instant::now();
                 }
                 "clear_spikes" => {
-                    for seg in &mut engine.session.segments {
-                        seg.spikes.clear();
-                        for app in seg.apps.values_mut() {
-                            app.spike_count = 0;
-                        }
-                    }
+                    engine.clear_spikes();
                     let _ = store.save_active(&engine.session);
                     last_save = Instant::now();
                 }
                 "reload_rules" => {
                     rules = store.load_rules();
                 }
-                _ => {}
+                "forget_seen" => {
+                    if let Some(id) = arg {
+                        engine.seen_apps.remove(&id);
+                        let _ = store.save_seen(&engine.seen_apps);
+                    }
+                }
+                "prune_seen" => {
+                    forget_inactive(&mut engine.seen_apps, &rules, t);
+                    let _ = store.save_seen(&engine.seen_apps);
+                }
+                action => {
+                    if arg.is_some_and(|id| engine.session.apply_rule(action, &id)) {
+                        let _ = store.save_active(&engine.session);
+                        last_save = Instant::now();
+                    }
+                }
             }
         }
         if stop_now {
@@ -249,11 +261,12 @@ pub fn run_collector(
             break;
         }
 
-        let has_focus = !rules.focused.is_empty();
+        let eff_rules = rules.with_session(&engine.session);
+        let has_focus = !eff_rules.focused.is_empty();
         let tick_ms = if has_focus {
-            rules.focus_ms
+            eff_rules.focus_ms
         } else {
-            rules.normal_ms
+            eff_rules.normal_ms
         };
         let elapsed = last_tick.elapsed();
         if elapsed < Duration::from_millis(tick_ms) {
@@ -270,15 +283,17 @@ pub fn run_collector(
         let dt = elapsed.as_secs_f64();
         last_tick = Instant::now();
 
-        let do_full = !rules.focus_only
-            && (!has_focus || last_full_scan.elapsed() >= Duration::from_millis(rules.normal_ms));
+        // "Only watch focused apps" needs a focused app. Without one everything is watched.
+        let do_full = !has_focus
+            || (!eff_rules.focus_only
+                && last_full_scan.elapsed() >= Duration::from_millis(eff_rules.normal_ms));
         if do_full {
             last_full_scan = Instant::now();
         }
 
-        let focused_set: HashSet<String> = rules.focused.iter().cloned().collect();
+        let focused_set: HashSet<String> = eff_rules.focused.iter().cloned().collect();
         let snap = reader.snapshot(&focused_set, !do_full, do_full || has_focus);
-        let res = engine.ingest(snap, now_ts, dt, do_full, &rules);
+        let res = engine.ingest(snap, now_ts, dt, do_full, &eff_rules);
 
         if rules.notify_spikes
             && !res.new_spikes.is_empty()
