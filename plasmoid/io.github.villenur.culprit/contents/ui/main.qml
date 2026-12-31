@@ -15,7 +15,6 @@ PlasmoidItem {
 
     property bool showHistory: false
     property bool pinnedPopup: false
-    property bool editingLabel: false
     property string expandedAppId: ""
     property string expandedSpikeAppId: ""
     readonly property int spikeViewMode: cfg.lastSpikeView
@@ -154,23 +153,8 @@ PlasmoidItem {
 
     readonly property double stopsAt: Backend.isRecording ? (Backend.session?.until_ts || 0) : 0
 
-    readonly property string monitorStatusLine: {
-        if (Backend.error) return Backend.error
-        const s = Backend.session
-        if (!s) return "Off · Idle (zero background load)"
-        const sleepNote = s.inhibit_sleep ? " · Blocking sleep" : ""
-        if (Backend.viewingHistory) {
-            return "Saved session from " + Logic.fmtDateShort(s.start_ts)
-                + " · " + Logic.fmtDuration(s.active_secs)
-                + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
-        }
-        if (Backend.isRecording) {
-            const lbl = s.label ? (" · " + s.label) : ""
-            return "Recording since " + Logic.fmtClock(s.start_ts) + lbl + sleepNote
-        }
-        return "Stopped · Last session " + Logic.fmtDuration(s.active_secs)
-            + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
-    }
+    // The timer in the top bar tells that it's recording, so this is empty when there's nothing to add.
+    readonly property string monitorStatusLine: Backend.error || Logic.statusLine(Backend.session, Backend.isRecording)
 
     readonly property string batteryStatusLine: {
         const b = Backend.battery
@@ -346,6 +330,10 @@ PlasmoidItem {
                     opacity: 0.75
                     font.pixelSize: K.Theme.smallFont.pixelSize
                     font.features: ({"tnum": 1})
+                    HoverHandler { id: timerHover }
+                    QQC2.ToolTip.text: Logic.timerTip(Backend.session, Backend.isRecording)
+                    QQC2.ToolTip.visible: timerHover.hovered
+                    QQC2.ToolTip.delay: K.Units.toolTipDelay
                 }
 
                 C.ToolButton {
@@ -353,10 +341,12 @@ PlasmoidItem {
                     icon.name: "view-history"
                     onClicked: {
                         root.showHistory = true
+                        // Its first row is the running session, not the saved one being viewed.
+                        if (Backend.viewingHistory) Backend.exitInspect()
                         Backend.loadHistory()
                         Backend.loadTrends()
                     }
-                    QQC2.ToolTip.text: "Saved sessions and comparison"
+                    QQC2.ToolTip.text: "Saved sessions, names and comparison"
                     QQC2.ToolTip.visible: hovered
                 }
 
@@ -515,37 +505,16 @@ PlasmoidItem {
                         }
 
                         RowLayout {
+                            visible: root.monitorStatusLine.length > 0
                             Layout.fillWidth: true
                             spacing: K.Units.smallSpacing
                             C.Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: root.monitorStatusLine
                                 opacity: 0.78
                                 font: K.Theme.smallFont
                                 wrapMode: Text.WordWrap
-                            }
-                            C.ToolButton {
-                                visible: !!Backend.session
-                                icon.name: Backend.session?.keep ? "rating" : "rating-unrated"
-                                down: pressed || !!Backend.session?.keep
-                                onClicked: Backend.keepSession(Backend.session.id, !Backend.session.keep)
-                                QQC2.ToolTip.text: Backend.session?.keep
-                                    ? "Kept in history (won't auto-delete)"
-                                    : "Keep this session in history"
-                                QQC2.ToolTip.visible: hovered
-                            }
-                            C.ToolButton {
-                                visible: !!Backend.session
-                                icon.name: "tag-symbolic"
-                                onClicked: {
-                                    root.editingLabel = !root.editingLabel
-                                    if (root.editingLabel) {
-                                        activeLabelField.text = Backend.session?.label || ""
-                                        activeLabelField.forceActiveFocus()
-                                    }
-                                }
-                                QQC2.ToolTip.text: "Name this session (e.g. MyApp v2.0)"
-                                QQC2.ToolTip.visible: hovered
                             }
                             C.ToolButton {
                                 visible: !!Backend.session && !Backend.isRecording
@@ -553,28 +522,6 @@ PlasmoidItem {
                                 onClicked: Backend.reset()
                                 QQC2.ToolTip.text: "Clear current readout"
                                 QQC2.ToolTip.visible: hovered
-                            }
-                        }
-
-                        RowLayout {
-                            visible: root.editingLabel && !!Backend.session
-                            Layout.fillWidth: true
-                            C.TextField {
-                                id: activeLabelField
-                                Layout.fillWidth: true
-                                placeholderText: "Session label (e.g. MyApp v2.0)"
-                                onAccepted: {
-                                    Backend.labelSession(Backend.session.id, text.trim())
-                                    root.editingLabel = false
-                                }
-                                Keys.onEscapePressed: root.editingLabel = false
-                            }
-                            C.Button {
-                                text: "Save"
-                                onClicked: {
-                                    Backend.labelSession(Backend.session.id, activeLabelField.text.trim())
-                                    root.editingLabel = false
-                                }
                             }
                         }
 

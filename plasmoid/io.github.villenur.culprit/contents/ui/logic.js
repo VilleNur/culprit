@@ -455,9 +455,34 @@ function answer(apps, rules, session, hasBattery, activeSecs, recording) {
     return { text: best.app.name + " stands out: " + texts.join(" and ") + ".", id: best.app.id, found: true };
 }
 
+function fmtRate(n) {
+    return (n || 0) < 10 ? (n || 0).toFixed(1) : String(Math.round(n));
+}
+
+// The session History shows apart from the saved ones: the running one, or a stopped one that was
+// too short to be saved. null when there is none.
+function currentSession(session, history, recording) {
+    if (!session) return null;
+    if (recording) return session;
+    var saved = (history || []).some(function(h) { return h.id === session.id; });
+    return !saved && (session.active_secs || 0) < 30 ? session : null;
+}
+
+function statusLine(session, recording) {
+    if (!session) return "Off · Idle (zero background load)";
+    if (!recording) return "Stopped · Showing the last session";
+    return [session.label, session.inhibit_sleep ? "Blocking sleep" : ""].filter(Boolean).join(" · ");
+}
+
+function timerTip(session, recording) {
+    if (!session) return "";
+    return (recording ? "Recording since " : "Started ") + fmtDateShort(session.start_ts) + ". Time asleep isn't counted.";
+}
+
 function appSummaryLine(a, hasBattery) {
     var parts = [];
-    parts.push("Avg " + (a.cpu_avg_pct || 0).toFixed(1) + "% CPU (" + fmtDuration(a.cpu_secs || 0) + ")");
+    var cpu = (a.cpu_avg_pct || 0).toFixed(1);
+    if (cpu !== "0.0") parts.push("Avg " + cpu + "% CPU (" + fmtDuration(a.cpu_secs || 0) + ")");
     var ram = fmtBytes(a.ram_avg_bytes || a.ram_last_bytes || 0);
     var delta = fmtDeltaBytes(a.ram_delta_bytes || 0);
     parts.push(delta ? (ram + " (" + delta + ")") : ram);
@@ -481,9 +506,8 @@ function appSubLine(a) {
     }
     if ((a.cpu_peak_pct || 0) >= 1.0) parts.push("Peak " + Math.round(a.cpu_peak_pct) + "% CPU");
     if ((a.gpu_peak_pct || 0) >= 2.0) parts.push("Peak " + Math.round(a.gpu_peak_pct) + "% GPU");
-    if ((a.wakeups_per_sec || 0) >= 5.0 || a._focused) {
-        parts.push((a.wakeups_per_sec || 0).toFixed(a.wakeups_per_sec >= 100 ? 0 : 1) + " wake-ups/s");
-    }
+    // Fewer hardly matter. The details show them for every app.
+    if ((a.wakeups_per_sec || 0) >= 100) parts.push(fmtRate(a.wakeups_per_sec) + " wake-ups/s");
     if ((a.spike_count || 0) > 0) {
         parts.push(a.spike_count + (a.spike_count === 1 ? " spike" : " spikes"));
     }

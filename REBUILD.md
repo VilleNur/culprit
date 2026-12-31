@@ -44,6 +44,10 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | A wake-up weighs 30 µs of a core in the battery estimate (was 150) | The old weight was for main threads only, about a tenth of the real number |
 | The answer sentence (`Logic.answer`) scores each app's reasons and shows the two worst | "Nothing unusual" is hidden during a shortage, because it would contradict it. Never resting is a reason only on battery |
 | *Battery* sorting only with a battery; estimated from all use when nothing was used on battery | Without this the list would have no order when plugged in |
+| Star and name only in History; its first row is the running session | They are used rarely, and took space in the main view all the time. A run under 30 s that has stopped is shown there too, so it can still be saved |
+| The list of saved sessions depends on the running session's id only | The session changes every 2 s, and a new list rebuilds the rows and wipes a name being typed |
+| The timer's tooltip has the start time; the status line shows only a name, blocked sleep, an error, or that it's off or stopped | "Recording since 13:58" repeated the timer next to it |
+| Rows leave out processor use that rounds to 0.0% and wake-ups under 100/s | They said nothing and filled the list. The details still have both |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
 | Report redaction of `$USER`, hostname, and `$HOME` | Strips obvious local identifiers from copied reports while clearly asking users to review app names and labels before sharing |
 

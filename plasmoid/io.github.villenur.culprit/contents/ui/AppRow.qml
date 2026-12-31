@@ -130,7 +130,7 @@ ColumnLayout {
                         }
 
                         Rectangle {
-                            visible: root.app.kind === "opendeck_plugin" || root.app.kind === "opendeck_host"
+                            visible: root.app.kind === "opendeck_plugin"
                             radius: 3
                             color: Qt.alpha(K.Theme.highlightColor, 0.18)
                             implicitWidth: odLbl.implicitWidth + 8
@@ -138,7 +138,7 @@ ColumnLayout {
                             C.Label {
                                 id: odLbl
                                 anchors.centerIn: parent
-                                text: root.app.kind === "opendeck_host" ? "OpenDeck" : "Deck plugin"
+                                text: "Deck plugin"
                                 font.pixelSize: Math.max(9, K.Theme.smallFont.pixelSize - 1)
                                 color: K.Theme.highlightColor
                             }
@@ -299,7 +299,7 @@ ColumnLayout {
                         + (root.app.ram_growth_bytes > 0 ? (" · growing: +" + Logic.fmtBytes(root.app.ram_growth_bytes) + " in " + Logic.fmtDuration(root.app.ram_growth_secs)) : "")
                         + "\nGPU: avg " + (root.app.gpu_avg_pct || 0).toFixed(2) + "% · peak "
                         + (root.app.gpu_peak_pct || 0).toFixed(1) + "%" + gpuMem
-                        + "\nWake-ups: " + (root.app.wakeups_per_sec || 0).toFixed(root.app.wakeups_per_sec >= 100 ? 0 : 1) + "/s"
+                        + "\nWake-ups: " + Logic.fmtRate(root.app.wakeups_per_sec) + "/s"
                         + " · Disk read / write: "
                         + Logic.fmtBytes(root.app.io_read_bytes) + " / " + Logic.fmtBytes(root.app.io_write_bytes)
                         + " · Processes: " + (root.app.proc_last || 0) + " (peak " + (root.app.proc_peak || 0) + ")"

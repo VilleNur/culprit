@@ -139,8 +139,7 @@ TestCase {
             wakeups_per_sec: 42.5, spike_count: 0
         }
         verify(Logic.appSummaryLine(igpuApp, false).indexOf("256 MB shared GPU") >= 0)
-        verify(Logic.appSubLine(igpuApp).indexOf("42.5 wake-ups/s") >= 0)
-        verify(Logic.appSubLine(igpuApp).indexOf("wake/s") < 0)
+        compare(Logic.appSubLine(igpuApp).indexOf("wake-ups"), -1, "too few to matter")
     }
 
     function test_rules_banners_and_fmt_ago() {
@@ -324,5 +323,35 @@ TestCase {
         compare(order([app("a", 5, 90), app("b", 40, 1), app("c", undefined, 50)]), "b,a,c")
         // Plugged in all the time: estimated from all use.
         compare(order([app("a", undefined, 9), app("b", undefined, 1), app("c", undefined, 50)]), "c,a,b")
+    }
+
+    function test_quiet_rows_leave_out_what_says_nothing() {
+        const chat = { id: "app:chat", name: "Chat", kind: "app", cpu_avg_pct: 0.04, cpu_secs: 0.4, ram_avg_bytes: 117 * 1048576, vram_peak_bytes: 761 * 1048576, wakeups_per_sec: 80.9 }
+        compare(Logic.appSummaryLine(chat, false), "117 MB · 761 MB VRAM")
+        compare(Logic.appSubLine(chat), "")
+        const busy = Object.assign({}, chat, { cpu_avg_pct: 0.06, cpu_secs: 4, wakeups_per_sec: 271.4 })
+        compare(Logic.appSummaryLine(busy, false), "Avg 0.1% CPU (4 s) · 117 MB · 761 MB VRAM")
+        compare(Logic.appSubLine(busy), "271 wake-ups/s")
+        compare([0, 4.25, 80.9].map(Logic.fmtRate).join(), "0.0,4.3,81")
+    }
+
+    function test_status_line_only_adds_to_the_timer() {
+        const s = { start_ts: 1775990000, label: "", inhibit_sleep: false }
+        compare(Logic.statusLine(s, true), "")
+        compare(Logic.statusLine(Object.assign({}, s, { label: "Test", inhibit_sleep: true }), true), "Test · Blocking sleep")
+        verify(Logic.statusLine(s, false).indexOf("Stopped") === 0)
+        verify(Logic.statusLine(null, false).indexOf("Off") === 0)
+        compare(Logic.timerTip(s, true), "Recording since " + Logic.fmtDateShort(s.start_ts) + ". Time asleep isn't counted.")
+        compare(Logic.timerTip(null, false), "")
+    }
+
+    function test_history_shows_the_running_session_apart() {
+        const s = { id: "b", active_secs: 600 }, history = [{ id: "b" }, { id: "a" }]
+        compare(Logic.currentSession(s, history, true), s, "also when a name already saved it")
+        compare(Logic.currentSession(s, history, false), null, "finished and saved")
+        compare(Logic.currentSession(s, [{ id: "a" }], false), null, "deleted from History")
+        const brief = { id: "c", active_secs: 12 }
+        compare(Logic.currentSession(brief, history, false), brief, "can still be saved")
+        compare(Logic.currentSession(null, history, false), null)
     }
 }

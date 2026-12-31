@@ -15,6 +15,13 @@ ColumnLayout {
     property string confirmDeleteId: ""
     property bool showAllHistory: false
     property bool showAllTrends: false
+    // The running session, or a stopped one that was too short to be saved. Naming or starring the
+    // running one also saves it, so it's left out of the list below until it ends.
+    readonly property var currentSession: Logic.currentSession(Backend.session, Backend.history, Backend.isRecording)
+    // Only the id: the session itself changes on every update, and a new list would rebuild the rows
+    // and wipe a name being typed.
+    readonly property string currentId: currentSession?.id || ""
+    readonly property var savedSessions: Backend.history.filter(h => h.id !== root.currentId)
     readonly property var trendLines: Logic.trendLines(Backend.trends)
     signal openSession(string sessionId)
 
@@ -53,10 +60,25 @@ ColumnLayout {
 
     spacing: K.Units.largeSpacing
 
+    ColumnLayout {
+        visible: !!root.currentSession
+        Layout.fillWidth: true
+        spacing: K.Units.smallSpacing
+        C.Label {
+            text: Backend.isRecording ? "Recording now" : "Latest run, not saved"
+            font.weight: Font.DemiBold
+        }
+        SessionRow {
+            meta: root.currentSession || ({})
+            view: root
+            current: true
+        }
+    }
+
     RowLayout {
         Layout.fillWidth: true
         C.Label {
-            text: "Saved sessions (" + Backend.history.length + ")"
+            text: "Saved sessions (" + root.savedSessions.length + ")"
             font.weight: Font.DemiBold
             Layout.fillWidth: true
         }
@@ -222,158 +244,25 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         font: K.Theme.smallFont
         opacity: 0.72
-        text: Backend.history.length === 0
-            ? "No saved sessions yet. Runs under 30 s aren't auto-saved unless starred with Keep."
-            : "Runs under 30 s aren't auto-saved unless starred with Keep."
+        text: (root.savedSessions.length === 0 ? "No saved sessions yet. " : "")
+            + "Runs under 30 s are saved only if you star or name them."
     }
 
     Repeater {
-        model: root.showAllHistory ? Backend.history : Backend.history.slice(0, 20)
-        delegate: ColumnLayout {
-            id: srow
+        model: root.showAllHistory ? root.savedSessions : root.savedSessions.slice(0, 20)
+        delegate: SessionRow {
             required property var modelData
-            readonly property bool isBaseline: root.baselineId === modelData.id
-            readonly property bool isTarget: root.compareTargetIds.indexOf(modelData.id) >= 0
-            Layout.fillWidth: true
-            spacing: 2
-
-            K.Separator { Layout.fillWidth: true; opacity: 0.5 }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: K.Units.smallSpacing
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 0
-                    C.Label {
-                        Layout.fillWidth: true
-                        text: (srow.modelData.label ? srow.modelData.label + " · " : "") + Logic.fmtDateShort(srow.modelData.start_ts)
-                        textFormat: Text.PlainText
-                        font.weight: srow.modelData.keep || srow.isBaseline ? Font.DemiBold : Font.Normal
-                        elide: Text.ElideRight
-                    }
-                    C.Label {
-                        Layout.fillWidth: true
-                        text: Logic.fmtDuration(srow.modelData.active_secs)
-                            + " · " + srow.modelData.segment_count + (srow.modelData.segment_count === 1 ? " part" : " parts")
-                            + " · " + srow.modelData.spike_count + (srow.modelData.spike_count === 1 ? " spike" : " spikes")
-                            + (srow.modelData.avg_watts != null ? (" · " + srow.modelData.avg_watts + " W") : "")
-                        font: K.Theme.smallFont
-                        opacity: 0.75
-                    }
-                }
-
-                // Open & inspect this saved session in the main view
-                C.ToolButton {
-                    icon.name: "document-open-symbolic"
-                    onClicked: root.openSession(srow.modelData.id)
-                    QQC2.ToolTip.text: "Open this session to inspect its apps and spikes"
-                    QQC2.ToolTip.visible: hovered
-                }
-
-                // Keep (prevent auto-pruning)
-                C.ToolButton {
-                    icon.name: srow.modelData.keep ? "rating" : "rating-unrated"
-                    down: pressed || !!srow.modelData.keep
-                    onClicked: Backend.keepSession(srow.modelData.id, !srow.modelData.keep)
-                    QQC2.ToolTip.text: srow.modelData.keep ? "Kept (won't auto-delete)" : "Keep this session forever"
-                    QQC2.ToolTip.visible: hovered
-                }
-
-                // Inline label editor
-                C.ToolButton {
-                    icon.name: "document-edit-symbolic"
-                    onClicked: root.editingLabelId = (root.editingLabelId === srow.modelData.id ? "" : srow.modelData.id)
-                    QQC2.ToolTip.text: "Add or edit a label (e.g. MyApp v2.0)"
-                    QQC2.ToolTip.visible: hovered
-                }
-
-                // Baseline / Multi-session Compare toggle
-                C.Button {
-                    text: !root.baselineId
-                        ? "Baseline"
-                        : (srow.isBaseline ? "Baseline" : (srow.isTarget ? "Comparing" : "+ Compare"))
-                    down: pressed || srow.isBaseline || srow.isTarget
-                    onClicked: {
-                        if (!root.baselineId) {
-                            root.baselineId = srow.modelData.id
-                            root.compareTargetIds = []
-                        } else if (srow.isBaseline) {
-                            root.clearComparison()
-                        } else {
-                            root.toggleCompareTarget(srow.modelData.id)
-                        }
-                    }
-                    QQC2.ToolTip.text: !root.baselineId
-                        ? "Set this session as the baseline to compare others against"
-                        : (srow.isBaseline ? "Click to clear baseline" : (srow.isTarget ? "Remove from comparison" : "Add this session to the comparison against the baseline"))
-                    QQC2.ToolTip.visible: hovered
-                }
-
-                C.ToolButton {
-                    icon.name: "edit-delete-symbolic"
-                    onClicked: root.confirmDeleteId = (root.confirmDeleteId === srow.modelData.id ? "" : srow.modelData.id)
-                    QQC2.ToolTip.text: "Delete session"
-                    QQC2.ToolTip.visible: hovered
-                }
-            }
-
-            RowLayout {
-                visible: root.confirmDeleteId === srow.modelData.id
-                Layout.fillWidth: true
-                spacing: K.Units.smallSpacing
-                C.Label {
-                    text: "Delete this saved session?"
-                    font: K.Theme.smallFont
-                    color: K.Theme.negativeTextColor
-                    Layout.fillWidth: true
-                }
-                C.Button {
-                    text: "Delete"
-                    onClicked: {
-                        root.confirmDeleteId = ""
-                        if (srow.isBaseline) root.clearComparison()
-                        else if (srow.isTarget) root.toggleCompareTarget(srow.modelData.id)
-                        Backend.deleteSession(srow.modelData.id)
-                    }
-                }
-                C.Button {
-                    text: "Cancel"
-                    onClicked: root.confirmDeleteId = ""
-                }
-            }
-
-            RowLayout {
-                visible: root.editingLabelId === srow.modelData.id
-                Layout.fillWidth: true
-                C.TextField {
-                    id: lblField
-                    Layout.fillWidth: true
-                    placeholderText: "e.g. MyApp v2.0"
-                    text: srow.modelData.label || ""
-                    onAccepted: {
-                        Backend.labelSession(srow.modelData.id, text.trim())
-                        root.editingLabelId = ""
-                    }
-                }
-                C.Button {
-                    text: "Save"
-                    onClicked: {
-                        Backend.labelSession(srow.modelData.id, lblField.text.trim())
-                        root.editingLabelId = ""
-                    }
-                }
-            }
+            meta: modelData
+            view: root
         }
     }
 
     C.ToolButton {
-        visible: Backend.history.length > 20
+        visible: root.savedSessions.length > 20
         Layout.alignment: Qt.AlignHCenter
         text: root.showAllHistory
             ? "Show fewer sessions"
-            : ("Show all " + Backend.history.length + " sessions")
+            : ("Show all " + root.savedSessions.length + " sessions")
         onClicked: root.showAllHistory = !root.showAllHistory
     }
 
