@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="showRecDot" type="Bool"><default>true</default></entry>
+    <entry name="showSpikeTint" type="Bool"><default>true</default></entry>
+    <entry name="showTimeInPanel" type="Bool"><default>false</default></entry>
+    <entry name="middleClick" type="Int"><default>0</default></entry>
+
+    <entry name="hoverMode" type="Int"><default>0</default></entry>
+    <entry name="rowActionStyle" type="Int"><default>0</default></entry>
+    <entry name="defaultFilter" type="Int"><default>0</default></entry>
+    <entry name="defaultSort" type="Int"><default>0</default></entry>
+    <entry name="maxRows" type="Int"><default>12</default></entry>
+    <entry name="spikeViewMode" type="Int"><default>0</default></entry>
+    <entry name="maxSpikeRows" type="Int"><default>4</default></entry>
+    <entry name="shortStep" type="Int"><default>15</default></entry>
+    <entry name="longStep" type="Int"><default>60</default></entry>
+    <entry name="showBatteryRow" type="Bool"><default>true</default></entry>
+  </group>
+</kcfg>

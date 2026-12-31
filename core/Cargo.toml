@@ -1,0 +1,17 @@
+[package]
+name = "culprit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Quiet, on-demand app resource, OpenDeck plugin, and spike monitor for Linux and KDE Plasma 6"
+license = "MIT"
+
+[[bin]]
+name = "culprit"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

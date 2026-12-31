@@ -1,0 +1,20 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Authors": [
+      {
+        "Name": "VilleNur"
+      }
+    ],
+    "BugReportUrl": "https://github.com/VilleNur/culprit/issues",
+    "Category": "System Information",
+    "Description": "Quiet on-demand app resource, OpenDeck plugin, and spike monitor",
+    "Icon": "utilities-system-monitor-symbolic",
+    "Id": "io.github.villenur.culprit",
+    "License": "MIT",
+    "Name": "Culprit",
+    "Version": "0.1.0",
+    "Website": "https://github.com/VilleNur/culprit"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

@@ -1,0 +1,197 @@
+import QtQuick
+import QtTest
+import "../plasmoid/io.github.villenur.culprit/contents/ui/logic.js" as Logic
+
+TestCase {
+    name: "CulpritLogicTests"
+
+    function test_duration_and_bytes() {
+        compare(Logic.fmtDuration(42), "42 s")
+        compare(Logic.fmtDuration(135), "2 m 15 s")
+        compare(Logic.fmtDuration(720), "12 min")
+        compare(Logic.fmtDuration(5400), "1 h 30 m")
+        compare(Logic.fmtBytes(512 * 1024 * 1024), "512 MB")
+        compare(Logic.fmtBytes(2.5 * 1024 * 1024 * 1024), "2.5 GB")
+        compare(Logic.fmtDeltaBytes(5 * 1024 * 1024), "")
+        compare(Logic.fmtDeltaBytes(50 * 1024 * 1024), "+50 MB")
+        compare(Logic.fmtDeltaBytes(-120 * 1024 * 1024), "−120 MB")
+    }
+
+    function test_next_time_parsing() {
+        const now = new Date(2026, 11, 31, 22, 0, 0).getTime()
+        const tsSameDay = Logic.nextTimeSec("23:30", now)
+        verify(tsSameDay > now / 1000)
+        compare(new Date(tsSameDay * 1000).getHours(), 23)
+        compare(new Date(tsSameDay * 1000).getMinutes(), 30)
+
+        const tsTomorrow = Logic.nextTimeSec("08:15", now)
+        verify(tsTomorrow > tsSameDay)
+        compare(Logic.nextTimeSec("25:99", now), 0)
+        compare(Logic.nextTimeSec("not-a-time", now), 0)
+    }
+
+    function test_filter_and_sort_apps() {
+        const apps = [
+            { id: "app:brave", name: "Brave", kind: "app", cpu_secs: 300, cpu_avg_pct: 5.0, ram_peak_bytes: 2e9, wakeups_per_sec: 12, spike_count: 1 },
+            { id: "opendeck:weather", name: "Weather", kind: "opendeck_plugin", cpu_secs: 10, cpu_avg_pct: 0.2, ram_peak_bytes: 15e6, wakeups_per_sec: 1, spike_count: 0 },
+            { id: "app:noisy", name: "Noisy", kind: "app", cpu_secs: 900, cpu_avg_pct: 15.0, ram_peak_bytes: 1e9, wakeups_per_sec: 40, spike_count: 5 }
+        ]
+        const rules = {
+            pinned: ["opendeck:weather"],
+            focused: [],
+            ignored: ["app:noisy"]
+        }
+
+        // Ignored hidden by default; pinned sorted first even with lower CPU time
+        const visible = Logic.filterAndSortApps(apps, rules, 0, 0, false)
+        compare(visible.length, 2)
+        compare(visible[0].id, "opendeck:weather")
+        compare(visible[1].id, "app:brave")
+
+        // OpenDeck filter (index 4)
+        const deckOnly = Logic.filterAndSortApps(apps, rules, 4, 0, false)
+        compare(deckOnly.length, 1)
+        compare(deckOnly[0].id, "opendeck:weather")
+
+        // Show ignored brings Noisy back
+        const withIgnored = Logic.filterAndSortApps(apps, rules, 0, 0, true)
+        compare(withIgnored.length, 3)
+
+        // System services roll up into ONE "System" row in Apps (index 0), with problematic ones sorted FIRST inside!
+        const quietSys = { id: "app:kworker", name: "Kworker", kind: "system", cpu_secs: 50, cpu_avg_pct: 1, ram_peak_bytes: 0, ram_delta_bytes: 0, wakeups_per_sec: 100, spike_count: 0 }
+        const rogueSys = { id: "app:journald", name: "Journald", kind: "system", cpu_secs: 200, cpu_avg_pct: 8, ram_peak_bytes: 500e6, ram_delta_bytes: 0, wakeups_per_sec: 400, spike_count: 2 }
+        const withSys = apps.concat([quietSys, rogueSys])
+        const appsView = Logic.filterAndSortApps(withSys, rules, 0, 0, false)
+        compare(appsView.length, 3) // Weather, Brave, + rolled-up System
+        const sysRow = appsView.find(a => a.id === "group:system")
+        verify(!!sysRow)
+        compare(sysRow._systemAlert, true)
+        compare(sysRow._memberCount, 2)
+        compare(sysRow._members[0].id, "app:journald") // Problematic one is first!
+        compare(sysRow.spike_count, 2)
+        // All (1) and System (5) still show individual system services flat
+        compare(Logic.filterAndSortApps(withSys, rules, 1, 0, false).length, 4)
+        compare(Logic.filterAndSortApps(withSys, rules, 5, 0, false).length, 2)
+
+        // Smart sort balances GPU/RAM/spikes against pure CPU time
+        const gpuHeavy = { id: "app:llama", name: "Llama", kind: "app", cpu_secs: 60, cpu_avg_pct: 2, gpu_avg_pct: 40, ram_avg_bytes: 8e9, vram_peak_bytes: 8e9, wakeups_per_sec: 50, spike_count: 4 }
+        const cpuOnly = { id: "app:cpu", name: "Cpu", kind: "app", cpu_secs: 180, cpu_avg_pct: 5, gpu_avg_pct: 0, ram_avg_bytes: 100e6, vram_peak_bytes: 0, wakeups_per_sec: 2, spike_count: 0 }
+        const smart = Logic.filterAndSortApps([cpuOnly, gpuHeavy], { pinned: [], focused: [], ignored: [] }, 0, 0, false)
+        compare(smart[0].id, "app:llama")
+    }
+
+    function test_cut_labels_and_shell_quote() {
+        compare(Logic.cutLabel("plasma_exit"), "After Plasma restart")
+        compare(Logic.cutLabel("sleep"), "After sleep")
+        compare(Logic.shellQuote("a'b"), "'a'\\''b'")
+    }
+
+    function test_group_spikes_worst_first() {
+        const spikes = [
+            { ts: 100, app_id: "app:rustc", app_name: "Rustc", app_kind: "app", metric: "cpu", kind: "heavy", peak_value: 88, duration_secs: 12 },
+            { ts: 95, app_id: "app:java", app_name: "Java", app_kind: "app", metric: "cpu", kind: "anomaly", peak_value: 20, duration_secs: 4 },
+            { ts: 90, app_id: "app:rustc", app_name: "Rustc", app_kind: "app", metric: "cpu", kind: "heavy", peak_value: 85, duration_secs: 14 },
+            { ts: 80, app_id: "app:llama", app_name: "Llama", app_kind: "app", metric: "gpu", kind: "heavy", peak_value: 98, duration_secs: 30 },
+            { ts: 70, app_id: "app:llama", app_name: "Llama", app_kind: "app", metric: "gpu", kind: "heavy", peak_value: 95, duration_secs: 25 },
+            { ts: 60, app_id: "app:llama", app_name: "Llama", app_kind: "app", metric: "cpu", kind: "heavy", peak_value: 47, duration_secs: 10 }
+        ]
+        const groups = Logic.groupSpikesByApp(spikes)
+        compare(groups.length, 3)
+        compare(groups[0].app_id, "app:llama")
+        compare(groups[0].count, 3)
+        compare(groups[0].peak_gpu, 98)
+        compare(groups[0].peak_cpu, 47)
+        compare(groups[1].app_id, "app:rustc")
+        compare(groups[1].count, 2)
+        compare(groups[2].app_id, "app:java")
+        verify(Logic.spikeGroupSummary(groups[0]).indexOf("98% GPU") >= 0)
+    }
+
+    function test_filter_spikes_and_igpu_shared_memory_and_ctx_label() {
+        const spikes = [
+            { ts: 100, app_id: "app:brave", app_name: "Brave", app_kind: "app", metric: "cpu", kind: "heavy", peak_value: 60, duration_secs: 5 },
+            { ts: 95, app_id: "app:noisy", app_name: "Noisy", app_kind: "app", metric: "cpu", kind: "heavy", peak_value: 80, duration_secs: 5 },
+            { ts: 90, app_id: "sys:indexer", app_name: "Indexer", app_kind: "system", metric: "cpu", kind: "heavy", peak_value: 45, duration_secs: 4 }
+        ]
+        const filtered = Logic.filterSpikes(spikes, { ignored: ["app:noisy", "group:system"] })
+        compare(filtered.length, 1)
+        compare(filtered[0].app_id, "app:brave")
+
+        // iGPU with 0 VRAM shows shared GPU memory (GTT), and subline says ctx/s
+        const igpuApp = {
+            id: "app:browser", name: "Browser", kind: "app",
+            cpu_avg_pct: 1.5, cpu_secs: 45, ram_avg_bytes: 500e6, ram_delta_bytes: 0,
+            gpu_avg_pct: 0.0, gpu_peak_pct: 0.0, vram_peak_bytes: 0, gtt_peak_bytes: 256 * 1024 * 1024,
+            wakeups_per_sec: 42.5, spike_count: 0
+        }
+        verify(Logic.appSummaryLine(igpuApp, false).indexOf("256 MB shared GPU") >= 0)
+        verify(Logic.appSubLine(igpuApp).indexOf("42.5 ctx/s") >= 0)
+        verify(Logic.appSubLine(igpuApp).indexOf("wake/s") < 0)
+    }
+
+    function test_rules_banners_and_fmt_ago() {
+        const rules = {
+            pinned: ["app:browser"],
+            focused: [],
+            ignored: [],
+            seen_apps: {
+                "app:browser": { name: "Browser", kind: "app", last_seen_ts: 1000 },
+                "app:notes": { name: "Notes", kind: "app", last_seen_ts: 1000 },
+                "opendeck:weather": { name: "Weather", kind: "opendeck_plugin", last_seen_ts: 1000 },
+                "app:sd-pam": { name: "(sd-pam)", kind: "system", last_seen_ts: 1000 }
+            }
+        }
+        const g = Logic.groupRulesBySection(rules, "")
+        compare(g.active.length, 1)
+        compare(g.active[0].id, "app:browser")
+        compare(g.apps.length, 1)
+        compare(g.apps[0].id, "app:notes")
+        compare(g.opendeck.length, 1)
+        compare(g.opendeck[0].id, "opendeck:weather")
+        compare(g.system.length, 1)
+        compare(g.system[0].id, "app:sd-pam")
+
+        // Search filters across all banners
+        const s = Logic.groupRulesBySection(rules, "pam")
+        compare(s.active.length, 0)
+        compare(s.apps.length, 0)
+        compare(s.system.length, 1)
+
+        compare(Logic.fmtAgo(1000, 1060), "just now")
+        compare(Logic.fmtAgo(1000, 1000 + 3 * 86400), "3 d ago")
+    }
+
+    function test_multi_segment_selection() {
+        const segs = [
+            { cut_reason: "start" }, { cut_reason: "sleep" },
+            { cut_reason: "plasma_exit" }, { cut_reason: "sleep" }, { cut_reason: "sleep" }
+        ]
+        // Plain click selects part 1; clicking again deselects back to Whole session
+        let r = Logic.updateSegmentSelection([], -1, 1, false, false, false, 5)
+        compare(r.selected, [1])
+        compare(r.anchor, 1)
+        compare(Logic.formatSelectedSegmentsLabel(r.selected, segs), "Part #2 of 5 · After sleep")
+
+        let r2 = Logic.updateSegmentSelection(r.selected, r.anchor, 1, false, false, false, 5)
+        compare(r2.selected, [])
+        compare(Logic.formatSelectedSegmentsLabel(r2.selected, segs), "5 parts · Whole session")
+
+        // Shift+click adds individual parts
+        let r3 = Logic.updateSegmentSelection([1], 1, 3, true, false, false, 5)
+        compare(r3.selected, [1, 3])
+        compare(Logic.formatSelectedSegmentsLabel(r3.selected, segs), "Parts #2, #4 of 5")
+
+        // Shift+click removes an already selected part
+        let r4 = Logic.updateSegmentSelection([1, 3], 3, 1, true, false, false, 5)
+        compare(r4.selected, [3])
+
+        // Alt+click selects full contiguous range between anchor (1) and clicked (3)
+        let r5 = Logic.updateSegmentSelection([1], 1, 3, false, true, false, 5)
+        compare(r5.selected, [1, 2, 3])
+        compare(Logic.formatSelectedSegmentsLabel(r5.selected, segs), "Parts #2–#4 of 5")
+
+        // Selecting all 5 normalizes back to Whole session ([])
+        let r6 = Logic.updateSegmentSelection([0], 0, 4, false, true, false, 5)
+        compare(r6.selected, [])
+    }
+}

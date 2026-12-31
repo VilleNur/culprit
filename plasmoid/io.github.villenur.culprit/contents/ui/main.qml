@@ -1,0 +1,883 @@
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls as QQC2
+import org.kde.kirigami as K
+import org.kde.plasma.plasmoid
+import org.kde.plasma.core as Core
+import org.kde.plasma.components as C
+import org.kde.plasma.extras as Extras
+import "logic.js" as Logic
+
+PlasmoidItem {
+    id: root
+    readonly property var cfg: Plasmoid.configuration
+    readonly property bool vertical: Plasmoid.formFactor === Core.Types.Vertical
+
+    property bool showHistory: false
+    property bool pinnedPopup: false
+    property bool editingLabel: false
+    property string expandedAppId: ""
+    property string expandedSpikeAppId: ""
+    property int spikeViewMode: cfg.spikeViewMode
+    property bool showAllSpikes: false
+    property bool showMoreApps: false
+    property int filterIdx: cfg.defaultFilter
+    property int sortIdx: cfg.defaultSort
+    property bool showIgnored: false
+    property string lastIgnoredId: ""
+    property string lastIgnoredName: ""
+    property bool spikeAttentionActive: false
+    property int lastSeenSpikeCount: 0
+
+    readonly property var filteredApps: Logic.filterAndSortApps(
+        Backend.apps, Backend.rules, filterIdx, sortIdx, showIgnored
+    )
+    readonly property var displayedApps: showMoreApps
+        ? filteredApps.slice(0, Math.max(cfg.maxRows * 4, 60))
+        : filteredApps.slice(0, cfg.maxRows)
+    readonly property var visibleSpikes: Logic.filterSpikes(Backend.spikes, Backend.rules)
+    readonly property var groupedSpikes: Logic.groupSpikesByApp(visibleSpikes)
+    readonly property var displayedSpikeGroups: spikeViewMode === 0
+        ? (showAllSpikes ? groupedSpikes : groupedSpikes.slice(0, cfg.maxSpikeRows))
+        : []
+    readonly property int ignoredCount: (Backend.rules?.ignored || []).length
+
+    onVisibleSpikesChanged: {
+        const count = visibleSpikes.length
+        if (Backend.isRecording && cfg.showSpikeTint && count > lastSeenSpikeCount) {
+            spikeAttentionActive = true
+            attentionTimer.restart()
+        } else if (count === 0) {
+            spikeAttentionActive = false
+            attentionTimer.stop()
+        }
+        lastSeenSpikeCount = count
+    }
+
+    // Keyed lookup maps + in-place ListModels so 2-second refreshes update data in place
+    // without destroying delegates (keeping hover tooltips, menus, and scroll rock-solid).
+    property var appsById: ({})
+    property var spikeGroupsById: ({})
+    ListModel { id: appsModel }
+    ListModel { id: spikeGroupsModel }
+
+    function syncIdModel(model, items, keyField) {
+        const ids = []
+        const want = {}
+        for (let i = 0; i < items.length; i++) {
+            const id = String(items[i][keyField])
+            ids.push(id)
+            want[id] = true
+        }
+        for (let i = model.count - 1; i >= 0; i--) {
+            if (!want[model.get(i).itemId]) model.remove(i)
+        }
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i]
+            let found = -1
+            for (let j = i; j < model.count; j++) {
+                if (model.get(j).itemId === id) { found = j; break }
+            }
+            if (found === i) continue
+            if (found > i) model.move(found, i, 1)
+            else model.insert(i, { itemId: id })
+        }
+    }
+
+    function syncAppsModel() {
+        const map = {}
+        const list = displayedApps
+        for (let i = 0; i < list.length; i++) map[list[i].id] = list[i]
+        appsById = map
+        syncIdModel(appsModel, list, "id")
+    }
+
+    function syncSpikesModel() {
+        const map = {}
+        const list = displayedSpikeGroups
+        for (let i = 0; i < list.length; i++) map[list[i].app_id] = list[i]
+        spikeGroupsById = map
+        syncIdModel(spikeGroupsModel, list, "app_id")
+    }
+
+    onDisplayedAppsChanged: syncAppsModel()
+    onDisplayedSpikeGroupsChanged: syncSpikesModel()
+
+    readonly property string monitorStatusLine: {
+        if (Backend.error) return Backend.error
+        const s = Backend.session
+        if (!s) return "Off · Idle (zero background load)"
+        const sleepNote = s.inhibit_sleep ? " · Blocking sleep" : ""
+        if (Backend.viewingHistory) {
+            return "Saved session from " + Logic.fmtDateShort(s.start_ts)
+                + " · " + Logic.fmtDuration(s.active_secs)
+                + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
+        }
+        if (Backend.isRecording) {
+            const until = s.until_ts > 0 ? (" · until " + Logic.fmtClock(s.until_ts)) : ""
+            const lbl = s.label ? (" · " + s.label) : ""
+            return "Recording since " + Logic.fmtClock(s.start_ts) + until + lbl + sleepNote
+        }
+        return "Stopped · Last session " + Logic.fmtDuration(s.active_secs)
+            + " (" + Backend.segments.length + (Backend.segments.length === 1 ? " part" : " parts") + ")"
+    }
+
+    readonly property string batteryStatusLine: {
+        const b = Backend.battery
+        if (!Backend.hasBattery || !cfg.showBatteryRow || !b || !b.present) return ""
+        let parts = []
+        if (b.drain_pct !== null && b.drain_pct !== undefined && b.drain_pct > 0) {
+            parts.push("Battery −" + Math.abs(b.drain_pct).toFixed(0) + "%")
+        } else if (b.end_pct !== null && b.end_pct !== undefined) {
+            parts.push("Battery " + Math.round(b.end_pct) + "%")
+        }
+        if ((b.sleep_drain_pct || 0) >= 0.5) {
+            parts.push("sleep −" + Math.round(b.sleep_drain_pct) + "%")
+        }
+        if (b.avg_watts !== null && b.avg_watts !== undefined) {
+            parts.push("avg " + b.avg_watts.toFixed(1) + " W")
+        } else if (b.last_watts !== null && b.last_watts !== undefined && b.discharging_now) {
+            parts.push(b.last_watts.toFixed(1) + " W")
+        }
+        if (!b.discharging_now && b.on_battery_secs <= 0) {
+            parts.push("plugged in")
+        }
+        return parts.join(" · ")
+    }
+
+    // Pulse NeedsAttentionStatus only briefly (6 s) on a new spike so auto-hide panels
+    // are never stuck open indefinitely.
+    Plasmoid.status: Backend.isRecording && root.spikeAttentionActive && cfg.showSpikeTint
+        ? Core.Types.NeedsAttentionStatus
+        : Core.Types.ActiveStatus
+    Plasmoid.icon: "utilities-system-monitor-symbolic"
+    hideOnWindowDeactivate: !root.pinnedPopup
+
+    // Hover shows NOTHING by default (hoverMode === 0), and also stays hidden whenever
+    // the chosen hover mode has nothing meaningful to show (e.g., no pinned apps and no spikes).
+    readonly property string hoverBody: {
+        if (cfg.hoverMode === 0 || !Backend.session) return ""
+        let lines = []
+        const list = cfg.hoverMode === 1
+            ? filteredApps.filter(a => a._pinned || a._focused).slice(0, 4)
+            : filteredApps.slice(0, 3)
+        for (let i = 0; i < list.length; i++) {
+            lines.push(list[i].name + ": " + Logic.appSummaryLine(list[i], Backend.hasBattery))
+        }
+        if (root.visibleSpikes.length > 0) {
+            const sp = root.visibleSpikes[0]
+            lines.push("Latest spike: " + sp.app_name + " " + sp.metric.toUpperCase() + " " + Math.round(sp.peak_value) + "%")
+        }
+        return lines.join("\n")
+    }
+    toolTipMainText: hoverBody.length > 0 ? "Culprit" : ""
+    toolTipSubText: hoverBody
+
+    Component.onCompleted: {
+        Backend.instances += 1
+        syncAppsModel()
+        syncSpikesModel()
+    }
+
+    onExpandedChanged: {
+        if (root.expanded) {
+            Backend.activeViews += 1
+            Backend.refresh()
+            if (root.showHistory) {
+                Backend.loadHistory()
+                Backend.loadTrends()
+            }
+        } else {
+            Backend.activeViews = Math.max(0, Backend.activeViews - 1)
+        }
+    }
+
+    // In widget-only mode, stop only when the last copy of Culprit unloads (safe across multi-panel setups).
+    Component.onDestruction: {
+        if (root.expanded) Backend.activeViews = Math.max(0, Backend.activeViews - 1)
+        Backend.instances = Math.max(0, Backend.instances - 1)
+        if (Backend.instances === 0 && Backend.running && Backend.session && !Backend.session.persistent) {
+            Backend.stop()
+        }
+    }
+
+    TextEdit { id: clipboard; visible: false; textFormat: TextEdit.PlainText }
+    Connections {
+        target: Backend
+        function onReportReady(text) {
+            clipboard.text = text
+            clipboard.selectAll()
+            clipboard.copy()
+            copyToast.visible = true
+            copyTimer.restart()
+        }
+    }
+    Timer { id: copyTimer; interval: 2200; onTriggered: copyToast.visible = false }
+    Timer { id: undoTimer; interval: 6000; onTriggered: { root.lastIgnoredId = ""; root.lastIgnoredName = "" } }
+    Timer { id: attentionTimer; interval: 6000; onTriggered: root.spikeAttentionActive = false }
+
+    compactRepresentation: MouseArea {
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+        onClicked: mouse => {
+            if (mouse.button !== Qt.MiddleButton) {
+                root.expanded = !root.expanded
+            } else if (root.cfg.middleClick === 0) {
+                if (Backend.isRecording) Backend.stop()
+                else Backend.startOpen()
+            } else if (Backend.session) {
+                Backend.requestReport("", Backend.selectedSegments)
+            }
+        }
+
+        Layout.minimumWidth: root.vertical ? 0 : row.implicitWidth + 8
+        Layout.preferredWidth: Layout.minimumWidth
+        Layout.minimumHeight: root.vertical ? row.implicitHeight + 8 : 0
+        Layout.preferredHeight: Layout.minimumHeight
+
+        RowLayout {
+            id: row
+            anchors.centerIn: parent
+            spacing: 4
+
+            CulpritIcon {
+                Layout.preferredWidth: K.Units.iconSizes.smallMedium
+                Layout.preferredHeight: Layout.preferredWidth
+                recording: Backend.isRecording
+                spiked: root.visibleSpikes.length > 0
+                showSpikeTint: root.cfg.showSpikeTint
+                showRecDot: root.cfg.showRecDot
+            }
+
+            C.Label {
+                visible: root.cfg.showTimeInPanel && !root.vertical && Backend.isRecording
+                text: Logic.fmtDuration(Backend.session?.active_secs || 0)
+                font.features: ({"tnum": 1})
+                opacity: 0.85
+            }
+        }
+    }
+
+    fullRepresentation: Extras.Representation {
+        Layout.minimumWidth: K.Units.gridUnit * 22
+        Layout.preferredWidth: K.Units.gridUnit * 25
+        Layout.minimumHeight: Math.min(K.Units.gridUnit * 36, Math.max(K.Units.gridUnit * 18, mainCol.implicitHeight + header.implicitHeight + 32))
+        Layout.preferredHeight: Layout.minimumHeight
+        collapseMarginsHint: true
+
+        header: Extras.PlasmoidHeading {
+            RowLayout {
+                anchors.fill: parent
+                spacing: K.Units.smallSpacing
+
+                C.ToolButton {
+                    visible: root.showHistory || Backend.viewingHistory
+                    icon.name: "go-previous-symbolic"
+                    onClicked: {
+                        if (root.showHistory) root.showHistory = false
+                        else Backend.exitInspect()
+                    }
+                    QQC2.ToolTip.text: root.showHistory ? "Back to monitor" : "Back to live session"
+                    QQC2.ToolTip.visible: hovered
+                }
+
+                K.Heading {
+                    text: root.showHistory
+                        ? "History & Compare"
+                        : (Backend.viewingHistory ? (Backend.session?.label || "Saved session") : "Culprit")
+                    level: 3
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+
+                C.Label {
+                    visible: !root.showHistory && !!Backend.session
+                    text: Logic.fmtDuration(Backend.viewActiveSecs)
+                    opacity: 0.75
+                    font.pixelSize: K.Theme.smallFont.pixelSize
+                    font.features: ({"tnum": 1})
+                }
+
+                C.ToolButton {
+                    visible: !root.showHistory
+                    icon.name: "view-history"
+                    onClicked: {
+                        root.showHistory = true
+                        Backend.loadHistory()
+                        Backend.loadTrends()
+                    }
+                    QQC2.ToolTip.text: "Saved sessions and comparison"
+                    QQC2.ToolTip.visible: hovered
+                }
+
+                C.ToolButton {
+                    visible: !root.showHistory && !!Backend.session
+                    icon.name: "edit-copy-symbolic"
+                    onClicked: Backend.requestReport("", Backend.selectedSegments)
+                    QQC2.ToolTip.text: "Copy report (username/host redacted — review before sharing)"
+                    QQC2.ToolTip.visible: hovered
+                }
+
+                C.ToolButton {
+                    icon.name: "configure"
+                    onClicked: Plasmoid.internalAction("configure").trigger()
+                    QQC2.ToolTip.text: "Configure Culprit"
+                    QQC2.ToolTip.visible: hovered
+                }
+
+                C.ToolButton {
+                    icon.name: "window-pin"
+                    checkable: true
+                    checked: root.pinnedPopup
+                    onToggled: root.pinnedPopup = checked
+                    QQC2.ToolTip.text: root.pinnedPopup ? "Unpin pop-up" : "Keep pop-up open"
+                    QQC2.ToolTip.visible: hovered
+                }
+            }
+        }
+
+        QQC2.ScrollView {
+            anchors.fill: parent
+            contentWidth: availableWidth
+            clip: true
+
+            ColumnLayout {
+                id: mainCol
+                width: parent.width - K.Units.largeSpacing * 2
+                x: K.Units.largeSpacing
+                y: K.Units.largeSpacing
+                spacing: K.Units.largeSpacing
+
+                K.InlineMessage {
+                    id: copyToast
+                    Layout.fillWidth: true
+                    visible: false
+                    type: K.MessageType.Positive
+                    text: "Report copied to clipboard."
+                }
+
+                K.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: root.lastIgnoredId.length > 0
+                    text: "Ignored " + root.lastIgnoredName
+                    actions: [
+                        K.Action {
+                            text: "Undo"
+                            onTriggered: {
+                                Backend.setAppRule("unignore", root.lastIgnoredId)
+                                root.lastIgnoredId = ""
+                                root.lastIgnoredName = ""
+                            }
+                        }
+                    ]
+                }
+
+                // Banner when viewing an older session opened from History
+                K.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: !root.showHistory && Backend.viewingHistory
+                    text: "Viewing a saved session."
+                    actions: [
+                        K.Action {
+                            text: "Back to live"
+                            onTriggered: Backend.exitInspect()
+                        }
+                    ]
+                }
+
+                HistoryView {
+                    visible: root.showHistory
+                    Layout.fillWidth: true
+                    onOpenSession: id => {
+                        root.showHistory = false
+                        Backend.inspectSession(id)
+                    }
+                }
+
+                ColumnLayout {
+                    visible: !root.showHistory
+                    Layout.fillWidth: true
+                    spacing: K.Units.largeSpacing
+
+                    // --- Monitor session control bar (mirrors Keep awake!) ---
+                    ColumnLayout {
+                        visible: !Backend.viewingHistory
+                        Layout.fillWidth: true
+                        spacing: K.Units.smallSpacing
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            K.Icon {
+                                source: "chronometer-symbolic"
+                                isMask: true
+                                color: K.Theme.textColor
+                                Layout.preferredWidth: K.Units.iconSizes.smallMedium
+                                Layout.preferredHeight: Layout.preferredWidth
+                            }
+                            C.Label { text: "Monitor"; font.weight: Font.DemiBold }
+                            Item { Layout.fillWidth: true }
+
+                            C.ToolButton {
+                                visible: !timeEntry.visible
+                                text: Backend.isRecording && (Backend.session?.until_ts || 0) > 0
+                                    ? Logic.fmtClock(Backend.session.until_ts)
+                                    : "Set a time"
+                                icon.name: "document-edit-symbolic"
+                                onClicked: {
+                                    timeEntry.text = ""
+                                    timeEntry.visible = true
+                                    timeEntry.forceActiveFocus()
+                                }
+                                QQC2.ToolTip.text: "Type when monitoring should stop (hh:mm)"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                            C.TextField {
+                                id: timeEntry
+                                readonly property double parsedTs: Logic.nextTimeSec(text, Date.now())
+                                visible: false
+                                placeholderText: "hh:mm"
+                                Layout.preferredWidth: K.Units.gridUnit * 5
+                                color: !text || parsedTs ? K.Theme.textColor : K.Theme.negativeTextColor
+                                onAccepted: {
+                                    if (parsedTs) Backend.startUntil(parsedTs)
+                                    if (parsedTs || !text.trim()) visible = false
+                                }
+                                onActiveFocusChanged: if (!activeFocus) visible = false
+                                Keys.onEscapePressed: visible = false
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            C.Button {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                text: "Off"
+                                down: pressed || !Backend.isRecording
+                                onClicked: Backend.stop()
+                            }
+                            C.Button {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                text: "+" + Logic.shortSpan(root.cfg.shortStep)
+                                onClicked: Backend.extendMinutes(root.cfg.shortStep)
+                            }
+                            C.Button {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                text: "+" + Logic.shortSpan(root.cfg.longStep)
+                                onClicked: Backend.extendMinutes(root.cfg.longStep)
+                            }
+                            C.Button {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1
+                                text: "On"
+                                down: pressed || (Backend.isRecording && (Backend.session?.until_ts || 0) === 0)
+                                onClicked: Backend.startOpen()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: K.Units.smallSpacing
+                            C.Label {
+                                Layout.fillWidth: true
+                                text: root.monitorStatusLine
+                                opacity: 0.78
+                                font: K.Theme.smallFont
+                                wrapMode: Text.WordWrap
+                            }
+                            C.ToolButton {
+                                visible: !!Backend.session
+                                icon.name: Backend.session?.keep ? "rating" : "rating-unrated"
+                                down: pressed || !!Backend.session?.keep
+                                onClicked: Backend.keepSession(Backend.session.id, !Backend.session.keep)
+                                QQC2.ToolTip.text: Backend.session?.keep
+                                    ? "Kept in history (won't auto-delete)"
+                                    : "Keep this session in history"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                            C.ToolButton {
+                                visible: !!Backend.session
+                                icon.name: "tag-symbolic"
+                                onClicked: {
+                                    root.editingLabel = !root.editingLabel
+                                    if (root.editingLabel) {
+                                        activeLabelField.text = Backend.session?.label || ""
+                                        activeLabelField.forceActiveFocus()
+                                    }
+                                }
+                                QQC2.ToolTip.text: "Name this session (e.g. MyApp v2.0)"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                            C.ToolButton {
+                                visible: !!Backend.session && !Backend.isRecording
+                                icon.name: "edit-clear-symbolic"
+                                onClicked: Backend.reset()
+                                QQC2.ToolTip.text: "Clear current readout"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                        }
+
+                        RowLayout {
+                            visible: root.editingLabel && !!Backend.session
+                            Layout.fillWidth: true
+                            C.TextField {
+                                id: activeLabelField
+                                Layout.fillWidth: true
+                                placeholderText: "Session label (e.g. MyApp v2.0)"
+                                onAccepted: {
+                                    Backend.labelSession(Backend.session.id, text.trim())
+                                    root.editingLabel = false
+                                }
+                                Keys.onEscapePressed: root.editingLabel = false
+                            }
+                            C.Button {
+                                text: "Save"
+                                onClicked: {
+                                    Backend.labelSession(Backend.session.id, activeLabelField.text.trim())
+                                    root.editingLabel = false
+                                }
+                            }
+                        }
+
+                        // Laptop-only battery summary line (hidden automatically on desktop)
+                        C.Label {
+                            visible: root.batteryStatusLine.length > 0
+                            Layout.fillWidth: true
+                            text: root.batteryStatusLine
+                            font: K.Theme.smallFont
+                            color: K.Theme.highlightColor
+                        }
+                    }
+
+                    // Battery summary when viewing a saved laptop session
+                    C.Label {
+                        visible: Backend.viewingHistory && root.batteryStatusLine.length > 0
+                        Layout.fillWidth: true
+                        text: root.batteryStatusLine
+                        font: K.Theme.smallFont
+                        color: K.Theme.highlightColor
+                    }
+
+                    // --- Segmented strips timeline (......!...!...) ---
+                    StripTimeline {
+                        visible: Backend.segments.length > 1
+                        Layout.fillWidth: true
+                        segments: Backend.segments
+                        selectedIndices: Backend.selectedSegments
+                        onSegmentsChosen: indices => Backend.selectSegments(indices)
+                    }
+
+                    // --- Spikes (grouped by app, worst first by default; clickable to inspect individual spikes) ---
+                    K.Separator { visible: root.visibleSpikes.length > 0; Layout.fillWidth: true }
+                    ColumnLayout {
+                        visible: root.visibleSpikes.length > 0
+                        Layout.fillWidth: true
+                        spacing: K.Units.smallSpacing
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: K.Units.smallSpacing
+                            K.Icon {
+                                source: "dialog-warning-symbolic"
+                                isMask: true
+                                color: K.Theme.neutralTextColor
+                                Layout.preferredWidth: K.Units.iconSizes.smallMedium
+                                Layout.preferredHeight: Layout.preferredWidth
+                            }
+                            C.Label {
+                                text: root.spikeViewMode === 0
+                                    ? ("Spikes (" + root.visibleSpikes.length + " · " + root.groupedSpikes.length + (root.groupedSpikes.length === 1 ? " app)" : " apps)"))
+                                    : ("Spikes (" + root.visibleSpikes.length + ")")
+                                font.weight: Font.DemiBold
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            C.ToolButton {
+                                text: root.spikeViewMode === 0 ? "Timeline" : "By app"
+                                onClicked: root.spikeViewMode = (root.spikeViewMode === 0 ? 1 : 0)
+                                QQC2.ToolTip.text: root.spikeViewMode === 0
+                                    ? "Switch to chronological spike timeline"
+                                    : "Group spikes by app (worst culprits first)"
+                                QQC2.ToolTip.visible: hovered
+                            }
+                            C.ToolButton {
+                                visible: !Backend.viewingHistory
+                                text: "Clear"
+                                onClicked: {
+                                    root.expandedSpikeAppId = ""
+                                    Backend.clearSpikes()
+                                }
+                            }
+                        }
+
+                        // Mode 0 (default): Grouped per app / OpenDeck plugin, worst culprits first
+                        Repeater {
+                            model: spikeGroupsModel
+                            delegate: ColumnLayout {
+                                id: sgrp
+                                required property string itemId
+                                readonly property var grp: root.spikeGroupsById[itemId] || ({ app_id: itemId, app_name: itemId, app_kind: "app", count: 0, peak_cpu: 0, peak_gpu: 0, total_secs: 0, has_anomaly: false, events: [] })
+                                readonly property bool open: root.expandedSpikeAppId === itemId
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: K.Units.smallSpacing
+
+                                    Item {
+                                        Layout.fillWidth: true
+                                        implicitHeight: sgRow.implicitHeight
+
+                                        RowLayout {
+                                            id: sgRow
+                                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+                                            spacing: K.Units.smallSpacing
+
+                                            C.Label {
+                                                text: sgrp.open ? "▾" : "▸"
+                                                opacity: 0.7
+                                                font: K.Theme.smallFont
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 0
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: K.Units.smallSpacing
+                                                    C.Label {
+                                                        text: sgrp.grp.app_name
+                                                        textFormat: Text.PlainText
+                                                        font.weight: Font.DemiBold
+                                                        elide: Text.ElideRight
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    Rectangle {
+                                                        visible: sgrp.grp.app_kind === "opendeck_plugin" || sgrp.grp.app_kind === "opendeck_host"
+                                                        radius: 3
+                                                        color: Qt.alpha(K.Theme.highlightColor, 0.18)
+                                                        implicitWidth: sgOd.implicitWidth + 8
+                                                        implicitHeight: sgOd.implicitHeight + 2
+                                                        C.Label {
+                                                            id: sgOd
+                                                            anchors.centerIn: parent
+                                                            text: sgrp.grp.app_kind === "opendeck_host" ? "OpenDeck" : "Deck plugin"
+                                                            font.pixelSize: Math.max(9, K.Theme.smallFont.pixelSize - 1)
+                                                            color: K.Theme.highlightColor
+                                                        }
+                                                    }
+                                                }
+                                                C.Label {
+                                                    Layout.fillWidth: true
+                                                    text: Logic.spikeGroupSummary(sgrp.grp)
+                                                    textFormat: Text.PlainText
+                                                    font: K.Theme.smallFont
+                                                    color: K.Theme.neutralTextColor
+                                                    opacity: 0.9
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.expandedSpikeAppId = (sgrp.open ? "" : sgrp.itemId)
+                                        }
+                                    }
+
+                                    C.ToolButton {
+                                        icon.name: "zoom-in-symbolic"
+                                        opacity: 0.78
+                                        onClicked: Backend.setAppRule("focus", sgrp.itemId)
+                                        QQC2.ToolTip.text: "Focus on " + sgrp.grp.app_name + " (faster sampling + threads, open files, GPU engines)"
+                                        QQC2.ToolTip.visible: hovered
+                                    }
+                                    C.ToolButton {
+                                        icon.name: "view-hidden"
+                                        opacity: 0.72
+                                        onClicked: {
+                                            if (root.expandedSpikeAppId === sgrp.itemId) root.expandedSpikeAppId = ""
+                                            Backend.setAppRule("ignore", sgrp.itemId)
+                                            root.lastIgnoredId = sgrp.itemId
+                                            root.lastIgnoredName = sgrp.grp.app_name
+                                            undoTimer.restart()
+                                        }
+                                        QQC2.ToolTip.text: "Ignore " + sgrp.grp.app_name + " (hide from lists and skip its spikes)"
+                                        QQC2.ToolTip.visible: hovered
+                                    }
+                                }
+
+                                // Expanded individual spike list for this app/plugin
+                                Rectangle {
+                                    visible: sgrp.open
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: K.Units.largeSpacing
+                                    radius: 5
+                                    color: Qt.alpha(K.Theme.textColor, 0.06)
+                                    implicitHeight: evCol.implicitHeight + K.Units.smallSpacing * 2
+
+                                    ColumnLayout {
+                                        id: evCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: K.Units.smallSpacing }
+                                        spacing: 2
+
+                                        Repeater {
+                                            model: sgrp.grp.events.slice(0, 12)
+                                            delegate: C.Label {
+                                                required property var modelData
+                                                Layout.fillWidth: true
+                                                font: K.Theme.smallFont
+                                                opacity: 0.85
+                                                text: Logic.fmtClockSec(modelData.ts)
+                                                    + " · " + modelData.metric.toUpperCase() + " " + Math.round(modelData.peak_value) + "%"
+                                                    + " for " + Math.round(modelData.duration_secs) + " s"
+                                                    + (modelData.kind === "anomaly" ? " (sudden jump)" : "")
+                                                    + (Backend.segments.length > 1 ? (" · part #" + (modelData.segment_idx + 1)) : "")
+                                            }
+                                        }
+                                        C.Label {
+                                            visible: sgrp.grp.events.length > 12
+                                            font: K.Theme.smallFont
+                                            opacity: 0.65
+                                            text: "+ " + (sgrp.grp.events.length - 12) + " earlier spikes"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Mode 1: Chronological spike timeline
+                        Repeater {
+                            model: root.spikeViewMode === 1
+                                ? (root.showAllSpikes ? root.visibleSpikes.slice(0, 20) : root.visibleSpikes.slice(0, root.cfg.maxSpikeRows))
+                                : []
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: K.Units.smallSpacing
+                                C.Label {
+                                    Layout.fillWidth: true
+                                    font: K.Theme.smallFont
+                                    wrapMode: Text.Wrap
+                                    text: Logic.fmtClockSec(modelData.ts) + " · " + modelData.app_name
+                                        + " · " + modelData.metric.toUpperCase() + " " + Math.round(modelData.peak_value) + "%"
+                                        + " (" + Math.round(modelData.duration_secs) + " s"
+                                        + (modelData.kind === "anomaly" ? ", sudden" : "") + ")"
+                                }
+                                C.ToolButton {
+                                    icon.name: "zoom-in-symbolic"
+                                    opacity: 0.78
+                                    onClicked: Backend.setAppRule("focus", modelData.app_id)
+                                    QQC2.ToolTip.text: "Focus on " + modelData.app_name
+                                    QQC2.ToolTip.visible: hovered
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            readonly property int totalItems: root.spikeViewMode === 0 ? root.groupedSpikes.length : root.visibleSpikes.length
+                            visible: totalItems > root.cfg.maxSpikeRows
+                            Layout.fillWidth: true
+                            Item { Layout.fillWidth: true }
+                            C.ToolButton {
+                                text: root.showAllSpikes
+                                    ? "Show fewer"
+                                    : ("Show " + (parent.totalItems - root.cfg.maxSpikeRows) + " more")
+                                onClicked: root.showAllSpikes = !root.showAllSpikes
+                            }
+                        }
+                    }
+
+                    // --- Apps & OpenDeck plugins list ---
+                    K.Separator { visible: !!Backend.session; Layout.fillWidth: true }
+                    ColumnLayout {
+                        visible: !!Backend.session
+                        Layout.fillWidth: true
+                        spacing: K.Units.smallSpacing
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: K.Units.smallSpacing
+
+                            C.Label {
+                                text: "Apps"
+                                font.weight: Font.DemiBold
+                            }
+                            Item { Layout.fillWidth: true }
+
+                            C.ComboBox {
+                                model: ["Apps", "All", "Pinned", "Focused", "OpenDeck", "System"]
+                                currentIndex: root.filterIdx
+                                onActivated: { root.filterIdx = currentIndex; root.showMoreApps = false }
+                                Layout.preferredWidth: K.Units.gridUnit * 6
+                            }
+
+                            C.ComboBox {
+                                model: ["Smart", "CPU time", "CPU %", "GPU %", "RAM", "Switches", "Spikes"]
+                                currentIndex: root.sortIdx
+                                onActivated: root.sortIdx = currentIndex
+                                Layout.preferredWidth: K.Units.gridUnit * 6
+                            }
+                        }
+
+                        C.Label {
+                            visible: root.filteredApps.length === 0
+                            Layout.fillWidth: true
+                            opacity: 0.72
+                            font: K.Theme.smallFont
+                            wrapMode: Text.WordWrap
+                            text: Backend.isRecording
+                                ? "Collecting first samples…"
+                                : "No apps match this filter."
+                        }
+
+                        Repeater {
+                            model: appsModel
+                            delegate: AppRow {
+                                required property string itemId
+                                readonly property var entry: root.appsById[itemId] || ({ id: itemId, name: itemId, kind: "app" })
+                                app: entry
+                                hasBattery: Backend.hasBattery && root.cfg.showBatteryRow
+                                rowActionStyle: root.cfg.rowActionStyle
+                                expanded: root.expandedAppId === itemId
+                                normalMs: Backend.rules?.normal_ms || 2000
+                                focusMs: Backend.rules?.focus_ms || 500
+                                onToggleExpanded: id => root.expandedAppId = (root.expandedAppId === id ? "" : id)
+                                onPinToggled: (id, pin) => Backend.setAppRule(pin ? "pin" : "unpin", id)
+                                onFocusToggled: (id, foc) => Backend.setAppRule(foc ? "focus" : "unfocus", id)
+                                onIgnoreToggled: (id, ign) => {
+                                    if (ign && root.expandedAppId === id) root.expandedAppId = ""
+                                    Backend.setAppRule(ign ? "ignore" : "unignore", id)
+                                    if (ign) {
+                                        root.lastIgnoredId = id
+                                        root.lastIgnoredName = entry.name || id
+                                        undoTimer.restart()
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            visible: root.filteredApps.length > root.cfg.maxRows || root.ignoredCount > 0
+                            Layout.fillWidth: true
+                            C.ToolButton {
+                                visible: root.filteredApps.length > root.cfg.maxRows
+                                text: root.showMoreApps
+                                    ? "Show fewer"
+                                    : ("+" + (root.filteredApps.length - root.cfg.maxRows) + " quieter apps")
+                                onClicked: root.showMoreApps = !root.showMoreApps
+                            }
+                            Item { Layout.fillWidth: true }
+                            C.ToolButton {
+                                visible: root.ignoredCount > 0
+                                text: root.showIgnored ? "Hide ignored" : ("Show " + root.ignoredCount + " ignored")
+                                onClicked: root.showIgnored = !root.showIgnored
+                            }
+                        }
+                    }
+
+                    Item { implicitHeight: K.Units.smallSpacing }
+                }
+            }
+        }
+    }
+}

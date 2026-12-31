@@ -1,0 +1,2014 @@
+//! Session engine: segmented timeline, per-app aggregation, two-tier spike detection,
+//! sleep/Plasma-restart cutting, A/B session comparison, and redacted text reporting.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+
+use crate::json::{Value, obj};
+use crate::model::{
+    AppKind, AppMetrics, Rules, SeenApp, Segment, Session, SpikeEvent, ThreadStat, TrendPoint,
+    compute_battery_shares, round1, round2,
+};
+use crate::sensors::{DrmUsage, ProcKey, SystemSnapshot, is_xe_video_engine};
+
+#[derive(Clone, Debug)]
+struct PendingSpike {
+    start_ts: u64,
+    app_name: String,
+    app_kind: AppKind,
+    kind: String, // "heavy" | "anomaly"
+    peak: f64,
+    baseline: f64,
+    duration_secs: f64,
+    /// Index into `seg.spikes` once the spike has reached `min_secs` and been recorded live.
+    recorded_idx: Option<usize>,
+}
+
+/// Last-seen counters per process, stored independently of partial (focused-only) scans
+/// so non-focused processes never lose their baseline between full scans.
+#[derive(Clone, Debug)]
+struct PrevProc {
+    cpu_ticks: u64,
+    wakeups: u64,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
+    drm: Option<DrmUsage>,
+    last_total_cpu_ticks: u64,
+    last_elapsed_secs: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IngestResult {
+    pub cut_segment: bool,
+    pub new_spikes: Vec<SpikeEvent>,
+}
+
+/// Stateful aggregator turning consecutive `SystemSnapshot`s into segmented session data.
+pub struct SessionEngine {
+    pub session: Session,
+    pub seen_apps: BTreeMap<String, SeenApp>,
+    has_baseline: bool,
+    prev_boottime: f64,
+    prev_wall_ts: u64,
+    prev_total_cpu_ticks: u64,
+    prev_plasma_pid: Option<u32>,
+    elapsed_active_secs: f64,
+    prev_procs: HashMap<ProcKey, PrevProc>,
+    prev_thread_ticks: HashMap<(ProcKey, u32), (String, u64)>,
+    pending_spikes: HashMap<(String, String), PendingSpike>,
+    clock_ticks_per_sec: f64,
+}
+
+impl SessionEngine {
+    pub fn new(
+        session: Session,
+        clock_ticks_per_sec: f64,
+        seen_apps: BTreeMap<String, SeenApp>,
+    ) -> Self {
+        Self {
+            session,
+            seen_apps,
+            has_baseline: false,
+            prev_boottime: 0.0,
+            prev_wall_ts: 0,
+            prev_total_cpu_ticks: 0,
+            prev_plasma_pid: None,
+            elapsed_active_secs: 0.0,
+            prev_procs: HashMap::new(),
+            prev_thread_ticks: HashMap::new(),
+            pending_spikes: HashMap::new(),
+            clock_ticks_per_sec: clock_ticks_per_sec.max(1.0),
+        }
+    }
+
+    /// Cut a fresh segment (strip) inside the current session, respecting `min_secs` for any pending spikes.
+    pub fn cut_segment(&mut self, now_ts: u64, reason: &str, min_secs: f64) {
+        self.flush_all_pending_spikes(min_secs);
+        let seg_count = self.session.segments.len();
+        if let Some(last) = self.session.segments.last_mut() {
+            if last.active_secs <= 0.0 && last.apps.is_empty() && seg_count > 1 {
+                last.start_ts = now_ts;
+                last.end_ts = now_ts;
+                last.cut_reason = reason.to_string();
+                self.reset_baselines();
+                return;
+            }
+            last.end_ts = now_ts;
+        }
+        let idx = self.session.segments.len();
+        self.session
+            .segments
+            .push(Segment::new(idx, now_ts, reason));
+        self.reset_baselines();
+    }
+
+    fn reset_baselines(&mut self) {
+        self.has_baseline = false;
+        self.prev_procs.clear();
+        self.prev_thread_ticks.clear();
+    }
+
+    /// Feed a new snapshot into the active segment.
+    /// `is_full_scan` indicates whether `snap.procs` includes all processes (false during focused-only ticks).
+    pub fn ingest(
+        &mut self,
+        snap: SystemSnapshot,
+        now_ts: u64,
+        dt_monotonic_secs: f64,
+        is_full_scan: bool,
+        rules: &Rules,
+    ) -> IngestResult {
+        self.session.has_battery = self.session.has_battery || snap.battery.present;
+        self.session.end_ts = now_ts;
+
+        if self.session.segments.is_empty() {
+            self.session.segments.push(Segment::new(0, now_ts, "start"));
+        }
+
+        if !self.has_baseline {
+            self.seed_baseline(&snap, now_ts);
+            return IngestResult::default();
+        }
+
+        // 1. Sleep-gap detection: Linux /proc/uptime uses CLOCK_BOOTTIME (advances during suspend),
+        //    whereas dt_monotonic_secs pauses during suspend.
+        let dt_boottime = (snap.boottime_secs - self.prev_boottime).max(0.0);
+        let dt_wall = now_ts.saturating_sub(self.prev_wall_ts) as f64;
+        let suspend_gap = (dt_boottime - dt_monotonic_secs).max(dt_wall - dt_monotonic_secs);
+        if suspend_gap > 5.0 {
+            self.cut_segment(now_ts, "sleep", rules.spike_min_secs);
+            self.seed_baseline(&snap, now_ts);
+            return IngestResult {
+                cut_segment: true,
+                new_spikes: Vec::new(),
+            };
+        }
+
+        // 2. Plasma restart detection: cleanly cut a strip if plasmashell PID changed.
+        if let (Some(p_old), Some(p_new)) = (self.prev_plasma_pid, snap.plasma_pid)
+            && p_old != p_new
+        {
+            self.cut_segment(now_ts, "plasma_exit", rules.spike_min_secs);
+            self.seed_baseline(&snap, now_ts);
+            return IngestResult {
+                cut_segment: true,
+                new_spikes: Vec::new(),
+            };
+        }
+
+        let dt = dt_monotonic_secs.clamp(0.1, 30.0);
+        self.elapsed_active_secs += dt;
+        let now_elapsed = self.elapsed_active_secs;
+        let seg_idx = self.session.segments.len() - 1;
+        let prev_boot_ticks = (self.prev_boottime * self.clock_ticks_per_sec) as u64;
+        let fallback_total_cpu_delta = snap
+            .cpu_total_ticks
+            .saturating_sub(self.prev_total_cpu_ticks);
+
+        struct TickApp {
+            name: String,
+            icon: String,
+            kind: AppKind,
+            cpu_ticks: u64,
+            cpu_pct_sum: f64,
+            proc_dt_max: f64,
+            rss_bytes: u64,
+            wakeups: u64,
+            io_read: u64,
+            io_write: u64,
+            drm_known: bool,
+            gfx_secs: f64,
+            video_secs: f64,
+            gpu_pct_sum: f64,
+            vram_bytes: u64,
+            gtt_bytes: u64,
+            fd_count: Option<u32>,
+            proc_count: u32,
+            child_names: Vec<String>,
+            focused: bool,
+            threads: Vec<ThreadStat>,
+        }
+
+        let mut per_app: HashMap<String, TickApp> = HashMap::new();
+        let mut next_threads: HashMap<(ProcKey, u32), (String, u64)> = HashMap::new();
+
+        for (key, cur) in &snap.procs {
+            let focused = rules.focused.contains(&cur.app.id);
+            let prev_opt = self.prev_procs.get(key).cloned();
+
+            // Preserve previous DRM counters if DRM wasn't read on this tick (unknown, not zero!).
+            let stored_drm = cur
+                .drm
+                .clone()
+                .or_else(|| prev_opt.as_ref().and_then(|p| p.drm.clone()));
+
+            // Update stored per-process baseline immediately for the next scan.
+            self.prev_procs.insert(
+                *key,
+                PrevProc {
+                    cpu_ticks: cur.cpu_ticks,
+                    wakeups: cur.wakeups,
+                    io_read_bytes: cur.io_read_bytes,
+                    io_write_bytes: cur.io_write_bytes,
+                    drm: stored_drm,
+                    last_total_cpu_ticks: snap.cpu_total_ticks,
+                    last_elapsed_secs: now_elapsed,
+                },
+            );
+
+            // Compute delta against this process's own previous sample.
+            // If this is a brand-new process spawned after the previous scan (starttime >= prev_boottime),
+            // count its work from 0 ticks so short-lived bursty processes aren't missed.
+            let (
+                proc_dt,
+                total_cpu_delta,
+                cpu_ticks,
+                wakeups,
+                io_read,
+                io_write,
+                is_new_since_prev,
+            ) = if let Some(ref p) = prev_opt {
+                let pdt = (now_elapsed - p.last_elapsed_secs).clamp(0.1, 60.0);
+                let tot = snap.cpu_total_ticks.saturating_sub(p.last_total_cpu_ticks);
+                (
+                    pdt,
+                    tot,
+                    cur.cpu_ticks.saturating_sub(p.cpu_ticks),
+                    cur.wakeups.saturating_sub(p.wakeups),
+                    cur.io_read_bytes.saturating_sub(p.io_read_bytes),
+                    cur.io_write_bytes.saturating_sub(p.io_write_bytes),
+                    false,
+                )
+            } else if cur.starttime > 0 && cur.starttime >= prev_boot_ticks {
+                (
+                    dt,
+                    fallback_total_cpu_delta,
+                    cur.cpu_ticks,
+                    cur.wakeups,
+                    cur.io_read_bytes,
+                    cur.io_write_bytes,
+                    true,
+                )
+            } else {
+                (dt, 0, 0, 0, 0, 0, false)
+            };
+
+            let proc_cpu_pct = if total_cpu_delta > 0 {
+                ((cpu_ticks as f64 * 100.0) / total_cpu_delta as f64).min(100.0)
+            } else {
+                0.0
+            };
+
+            // Compute GPU delta across AMD/i915 (nanoseconds) and Intel xe (cycle ratios).
+            let mut drm_known = false;
+            let mut proc_gfx_secs = 0.0;
+            let mut proc_video_secs = 0.0;
+            let mut proc_vram = 0u64;
+            let mut proc_gtt = 0u64;
+            let mut proc_gpu_pct = 0.0;
+
+            if let Some(cur_drm) = &cur.drm {
+                drm_known = true;
+                proc_vram = cur_drm.vram_bytes;
+                proc_gtt = cur_drm.gtt_bytes;
+
+                if let Some(prev_drm) = prev_opt.as_ref().and_then(|p| p.drm.as_ref()) {
+                    let d_gfx_ns = cur_drm.gfx_ns.saturating_sub(prev_drm.gfx_ns);
+                    let d_vid_ns = cur_drm.video_ns.saturating_sub(prev_drm.video_ns);
+                    proc_gfx_secs += d_gfx_ns as f64 / 1e9;
+                    proc_video_secs += d_vid_ns as f64 / 1e9;
+
+                    for (eng, cur_e) in &cur_drm.xe_engines {
+                        if let Some(prev_e) = prev_drm.xe_engines.get(eng) {
+                            let d_cyc = cur_e.cycles.saturating_sub(prev_e.cycles);
+                            let d_tot = cur_e.total_cycles.saturating_sub(prev_e.total_cycles);
+                            if d_tot > 0 {
+                                let cap = cur_e.capacity.max(1) as f64;
+                                let frac = (d_cyc as f64 / (d_tot as f64 * cap)).clamp(0.0, 1.0);
+                                let eng_secs = frac * proc_dt;
+                                if is_xe_video_engine(eng) {
+                                    proc_video_secs += eng_secs;
+                                } else {
+                                    proc_gfx_secs += eng_secs;
+                                }
+                            }
+                        }
+                    }
+                } else if is_new_since_prev {
+                    // Freshly started process: AMD/i915 counters start at 0.
+                    // (Intel xe total_cycles is a global GPU clock, so it needs two samples.)
+                    proc_gfx_secs += cur_drm.gfx_ns as f64 / 1e9;
+                    proc_video_secs += cur_drm.video_ns as f64 / 1e9;
+                }
+
+                proc_gpu_pct = (((proc_gfx_secs + proc_video_secs) / proc_dt) * 100.0).min(100.0);
+            }
+
+            let mut proc_threads = Vec::new();
+            if focused {
+                for (tid, tname, tticks) in &cur.threads {
+                    next_threads.insert((*key, *tid), (tname.clone(), *tticks));
+                    if let Some((_, prev_t)) = self.prev_thread_ticks.get(&(*key, *tid)) {
+                        let d = tticks.saturating_sub(*prev_t);
+                        if d > 0 && total_cpu_delta > 0 {
+                            let pct = (d as f64 * 100.0) / total_cpu_delta as f64;
+                            let secs = d as f64 / self.clock_ticks_per_sec;
+                            proc_threads.push(ThreadStat {
+                                name: tname.clone(),
+                                cpu_pct: pct,
+                                cpu_secs: secs,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let entry = per_app
+                .entry(cur.app.id.clone())
+                .or_insert_with(|| TickApp {
+                    name: cur.app.name.clone(),
+                    icon: cur.app.icon.clone(),
+                    kind: cur.app.kind.clone(),
+                    cpu_ticks: 0,
+                    cpu_pct_sum: 0.0,
+                    proc_dt_max: proc_dt,
+                    rss_bytes: 0,
+                    wakeups: 0,
+                    io_read: 0,
+                    io_write: 0,
+                    drm_known: false,
+                    gfx_secs: 0.0,
+                    video_secs: 0.0,
+                    gpu_pct_sum: 0.0,
+                    vram_bytes: 0,
+                    gtt_bytes: 0,
+                    fd_count: None,
+                    proc_count: 0,
+                    child_names: Vec::new(),
+                    focused,
+                    threads: Vec::new(),
+                });
+
+            entry.cpu_ticks += cpu_ticks;
+            entry.cpu_pct_sum = (entry.cpu_pct_sum + proc_cpu_pct).min(100.0);
+            entry.proc_dt_max = entry.proc_dt_max.max(proc_dt);
+            entry.rss_bytes += cur.rss_bytes;
+            entry.wakeups += wakeups;
+            entry.io_read += io_read;
+            entry.io_write += io_write;
+            if drm_known {
+                entry.drm_known = true;
+                entry.gfx_secs += proc_gfx_secs;
+                entry.video_secs += proc_video_secs;
+                entry.gpu_pct_sum = (entry.gpu_pct_sum + proc_gpu_pct).min(100.0);
+                entry.vram_bytes += proc_vram;
+                entry.gtt_bytes += proc_gtt;
+            }
+            if let Some(fds) = cur.fd_count {
+                entry.fd_count = Some(entry.fd_count.unwrap_or(0) + fds);
+            }
+            entry.proc_count += 1;
+            if !entry.child_names.contains(&cur.comm) && entry.child_names.len() < 8 {
+                entry.child_names.push(cur.comm.clone());
+            }
+            entry.threads.extend(proc_threads);
+        }
+
+        // Prune exited processes using live_keys even during focus_only ticks!
+        if !snap.live_keys.is_empty() {
+            self.prev_procs.retain(|k, _| snap.live_keys.contains(k));
+        } else if is_full_scan {
+            self.prev_procs.retain(|k, _| snap.procs.contains_key(k));
+        }
+
+        // Update active segment & detect spikes.
+        let seg = &mut self.session.segments[seg_idx];
+        seg.end_ts = now_ts;
+        seg.active_secs += dt;
+
+        // Battery metrics (laptop only): compute active drain within this continuous part.
+        if snap.battery.present {
+            seg.battery.present = true;
+            if seg.battery.start_pct.is_none() {
+                seg.battery.start_pct = snap.battery.capacity_pct;
+            }
+            if snap.battery.capacity_pct.is_some() {
+                seg.battery.end_pct = snap.battery.capacity_pct;
+            }
+            if let (Some(s), Some(e)) = (seg.battery.start_pct, seg.battery.end_pct) {
+                seg.battery.active_drain_pct = (s - e).max(0.0);
+            }
+            seg.battery.discharging_now = snap.battery.discharging;
+            seg.battery.last_watts = snap.battery.watts;
+            if snap.battery.discharging {
+                seg.battery.on_battery_secs += dt;
+                if let Some(w) = snap.battery.watts {
+                    seg.battery.watt_secs += w * dt;
+                    if w > seg.battery.peak_watts {
+                        seg.battery.peak_watts = w;
+                    }
+                }
+            }
+        }
+
+        struct SpikeCandidate {
+            app_id: String,
+            app_name: String,
+            app_kind: AppKind,
+            app_dt: f64,
+            cpu_pct: f64,
+            cpu_base: f64,
+            gpu_pct: Option<f64>,
+            gpu_base: f64,
+            prior_samples: u64,
+        }
+        let mut spike_checks: Vec<SpikeCandidate> = Vec::new();
+        let seen_app_ids: HashSet<String> = per_app.keys().cloned().collect();
+        let on_battery_now = snap.battery.present && snap.battery.discharging;
+
+        for (app_id, t) in per_app {
+            let cpu_pct = t.cpu_pct_sum;
+            let cpu_secs = t.cpu_ticks as f64 / self.clock_ticks_per_sec;
+            let gpu_secs = t.gfx_secs + t.video_secs;
+            let gpu_pct = t.gpu_pct_sum;
+            let app_dt = t.proc_dt_max;
+
+            let is_notable = t.cpu_ticks > 0
+                || t.rss_bytes > 0
+                || gpu_secs > 0.0
+                || t.vram_bytes > 0
+                || t.gtt_bytes > 0
+                || t.kind == AppKind::OpenDeckPlugin
+                || t.kind == AppKind::OpenDeckHost
+                || rules.pinned.contains(&app_id)
+                || rules.focused.contains(&app_id);
+            if !is_notable {
+                continue;
+            }
+
+            self.seen_apps.insert(
+                app_id.clone(),
+                SeenApp {
+                    name: t.name.clone(),
+                    kind: t.kind.clone(),
+                    last_seen_ts: now_ts,
+                },
+            );
+
+            let app = seg.apps.entry(app_id.clone()).or_insert_with(|| {
+                AppMetrics::new(
+                    app_id.clone(),
+                    t.name.clone(),
+                    t.icon.clone(),
+                    t.kind.clone(),
+                )
+            });
+            let prior_samples = app.samples;
+            let prior_cpu_avg = if app.present_secs > 0.0 {
+                app.cpu_sum_pct_secs / app.present_secs
+            } else {
+                0.0
+            };
+            let prior_gpu_avg = if app.present_secs > 0.0 {
+                app.gpu_sum_pct_secs / app.present_secs
+            } else {
+                0.0
+            };
+
+            if app.samples == 0 {
+                app.ram_first_bytes = t.rss_bytes;
+                app.fd_first = t.fd_count;
+            }
+            app.samples += 1;
+            if t.focused {
+                app.focused_samples += 1;
+            }
+            app.present_secs += app_dt;
+            app.cpu_secs += cpu_secs;
+            app.cpu_sum_pct_secs += cpu_pct * app_dt;
+            app.cpu_peak_pct = app.cpu_peak_pct.max(cpu_pct);
+            app.cpu_last_pct = cpu_pct;
+
+            app.ram_last_bytes = t.rss_bytes;
+            app.ram_sum_byte_secs += (t.rss_bytes as f64) * app_dt;
+            app.ram_peak_bytes = app.ram_peak_bytes.max(t.rss_bytes);
+
+            if t.drm_known {
+                app.gpu_secs += gpu_secs;
+                app.gpu_sum_pct_secs += gpu_pct * app_dt;
+                app.gpu_peak_pct = app.gpu_peak_pct.max(gpu_pct);
+                app.gpu_last_pct = gpu_pct;
+                app.gpu_engines.gfx_secs += t.gfx_secs;
+                app.gpu_engines.video_secs += t.video_secs;
+
+                app.vram_last_bytes = t.vram_bytes;
+                app.vram_peak_bytes = app.vram_peak_bytes.max(t.vram_bytes);
+                app.gtt_last_bytes = t.gtt_bytes;
+                app.gtt_peak_bytes = app.gtt_peak_bytes.max(t.gtt_bytes);
+            }
+
+            app.wakeups_total += t.wakeups;
+            app.io_read_bytes += t.io_read;
+            app.io_write_bytes += t.io_write;
+
+            if on_battery_now {
+                app.on_battery_energy_weight +=
+                    cpu_secs * 1.0 + gpu_secs * 1.6 + (t.wakeups as f64) * 0.00015;
+            }
+
+            if let Some(fds) = t.fd_count {
+                app.fd_last = Some(fds);
+                app.fd_peak = Some(app.fd_peak.map_or(fds, |cur| cur.max(fds)));
+            }
+            app.proc_last = t.proc_count;
+            app.proc_peak = app.proc_peak.max(t.proc_count);
+            for cname in t.child_names {
+                if !app.child_names.contains(&cname) && app.child_names.len() < 10 {
+                    app.child_names.push(cname);
+                }
+            }
+            if t.focused && !t.threads.is_empty() {
+                let mut threads = t.threads;
+                threads.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+                threads.truncate(5);
+                app.top_threads = threads;
+            }
+
+            let is_ignored = rules.ignored.contains(&app_id)
+                || (t.kind == AppKind::System && rules.ignored.contains("group:system"));
+            if !is_ignored {
+                spike_checks.push(SpikeCandidate {
+                    app_id,
+                    app_name: t.name,
+                    app_kind: t.kind,
+                    app_dt,
+                    cpu_pct,
+                    cpu_base: prior_cpu_avg,
+                    gpu_pct: t.drm_known.then_some(gpu_pct),
+                    gpu_base: prior_gpu_avg,
+                    prior_samples,
+                });
+            }
+        }
+
+        // Close pending spikes for apps that exited / disappeared.
+        let disappeared_keys: Vec<(String, String)> = self
+            .pending_spikes
+            .keys()
+            .filter(|(aid, _)| {
+                !seen_app_ids.contains(aid) && (is_full_scan || rules.focused.contains(aid))
+            })
+            .cloned()
+            .collect();
+        for key in disappeared_keys {
+            if let Some(done) = self.pending_spikes.remove(&key)
+                && done.recorded_idx.is_none()
+                && done.duration_secs >= rules.spike_min_secs
+            {
+                let _ = self.record_spike(seg_idx, &key.0, &key.1, done);
+            }
+        }
+
+        let mut new_spikes = Vec::new();
+        for c in spike_checks {
+            if let Some(ev) = self.check_spike(
+                seg_idx,
+                now_ts,
+                c.app_dt,
+                &c.app_id,
+                &c.app_name,
+                &c.app_kind,
+                "cpu",
+                c.cpu_pct,
+                c.cpu_base,
+                c.prior_samples,
+                rules.cpu_spike_pct,
+                rules.anomaly_cpu_pct,
+                rules.spike_min_secs,
+            ) {
+                new_spikes.push(ev);
+            }
+            if let Some(gpu_val) = c.gpu_pct
+                && let Some(ev) = self.check_spike(
+                    seg_idx,
+                    now_ts,
+                    c.app_dt,
+                    &c.app_id,
+                    &c.app_name,
+                    &c.app_kind,
+                    "gpu",
+                    gpu_val,
+                    c.gpu_base,
+                    c.prior_samples,
+                    rules.gpu_spike_pct,
+                    rules.anomaly_gpu_pct,
+                    rules.spike_min_secs,
+                )
+            {
+                new_spikes.push(ev);
+            }
+        }
+
+        self.prev_thread_ticks = next_threads;
+        self.prev_boottime = snap.boottime_secs;
+        self.prev_wall_ts = now_ts;
+        self.prev_total_cpu_ticks = snap.cpu_total_ticks;
+        if snap.plasma_pid.is_some() {
+            self.prev_plasma_pid = snap.plasma_pid;
+        }
+        IngestResult {
+            cut_segment: false,
+            new_spikes,
+        }
+    }
+
+    fn seed_baseline(&mut self, snap: &SystemSnapshot, now_ts: u64) {
+        self.has_baseline = true;
+        self.prev_boottime = snap.boottime_secs;
+        self.prev_wall_ts = now_ts;
+        self.prev_total_cpu_ticks = snap.cpu_total_ticks;
+        if snap.plasma_pid.is_some() {
+            self.prev_plasma_pid = snap.plasma_pid;
+        }
+        if snap.battery.present
+            && let Some(seg) = self.session.segments.last_mut()
+        {
+            seg.battery.present = true;
+            if seg.battery.start_pct.is_none() {
+                seg.battery.start_pct = snap.battery.capacity_pct;
+            }
+            if snap.battery.capacity_pct.is_some() {
+                seg.battery.end_pct = snap.battery.capacity_pct;
+            }
+            seg.battery.discharging_now = snap.battery.discharging;
+            seg.battery.last_watts = snap.battery.watts;
+        }
+        self.prev_procs.clear();
+        for (key, p) in &snap.procs {
+            self.prev_procs.insert(
+                *key,
+                PrevProc {
+                    cpu_ticks: p.cpu_ticks,
+                    wakeups: p.wakeups,
+                    io_read_bytes: p.io_read_bytes,
+                    io_write_bytes: p.io_write_bytes,
+                    drm: p.drm.clone(),
+                    last_total_cpu_ticks: snap.cpu_total_ticks,
+                    last_elapsed_secs: self.elapsed_active_secs,
+                },
+            );
+        }
+        self.prev_thread_ticks.clear();
+        for (key, p) in &snap.procs {
+            for (tid, tname, tticks) in &p.threads {
+                self.prev_thread_ticks
+                    .insert((*key, *tid), (tname.clone(), *tticks));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_spike(
+        &mut self,
+        seg_idx: usize,
+        now_ts: u64,
+        dt: f64,
+        app_id: &str,
+        app_name: &str,
+        app_kind: &AppKind,
+        metric: &str,
+        val: f64,
+        baseline: f64,
+        prior_samples: u64,
+        heavy_thresh: f64,
+        anomaly_thresh: f64,
+        min_secs: f64,
+    ) -> Option<SpikeEvent> {
+        let key = (app_id.to_string(), metric.to_string());
+        let already_pending = self.pending_spikes.contains_key(&key);
+        let is_heavy = val >= heavy_thresh;
+        let is_anomaly = !is_heavy
+            && val >= anomaly_thresh
+            && (already_pending || (prior_samples >= 5 && baseline < 1.5));
+
+        if is_heavy || is_anomaly {
+            let kind = if is_heavy { "heavy" } else { "anomaly" };
+            let entry = self
+                .pending_spikes
+                .entry(key.clone())
+                .or_insert_with(|| PendingSpike {
+                    start_ts: now_ts,
+                    app_name: app_name.to_string(),
+                    app_kind: app_kind.clone(),
+                    kind: kind.to_string(),
+                    peak: val,
+                    baseline,
+                    duration_secs: 0.0,
+                    recorded_idx: None,
+                });
+            entry.duration_secs += dt;
+            if val > entry.peak {
+                entry.peak = val;
+            }
+            if is_heavy {
+                entry.kind = "heavy".to_string();
+            }
+
+            if let Some(idx) = entry.recorded_idx {
+                // Already recorded: update live peak/duration/kind in place without emitting a duplicate.
+                if let Some(seg) = self.session.segments.get_mut(seg_idx)
+                    && let Some(ev) = seg.spikes.get_mut(idx)
+                {
+                    ev.peak_value = entry.peak;
+                    ev.duration_secs = entry.duration_secs;
+                    ev.kind = entry.kind.clone();
+                }
+                None
+            } else if entry.duration_secs >= min_secs {
+                // First moment reaching min_secs: record and emit once!
+                let snapshot_pending = entry.clone();
+                let (ev, idx) = self.record_spike(seg_idx, &key.0, &key.1, snapshot_pending)?;
+                if let Some(e) = self.pending_spikes.get_mut(&key) {
+                    e.recorded_idx = Some(idx);
+                }
+                Some(ev)
+            } else {
+                None
+            }
+        } else if let Some(done) = self.pending_spikes.remove(&key) {
+            // Spike ended. If already recorded live, keep its final state; otherwise check min_secs.
+            if done.recorded_idx.is_none() && done.duration_secs >= min_secs {
+                self.record_spike(seg_idx, &key.0, &key.1, done)
+                    .map(|(ev, _)| ev)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn flush_all_pending_spikes(&mut self, min_secs: f64) {
+        let seg_idx = self.session.segments.len().saturating_sub(1);
+        let pending: Vec<_> = self.pending_spikes.drain().collect();
+        for ((app_id, metric), done) in pending {
+            if done.recorded_idx.is_none() && done.duration_secs >= min_secs {
+                let _ = self.record_spike(seg_idx, &app_id, &metric, done);
+            }
+        }
+    }
+
+    fn record_spike(
+        &mut self,
+        seg_idx: usize,
+        app_id: &str,
+        metric: &str,
+        done: PendingSpike,
+    ) -> Option<(SpikeEvent, usize)> {
+        let seg = self.session.segments.get_mut(seg_idx)?;
+        let ev = SpikeEvent {
+            ts: done.start_ts,
+            segment_idx: seg_idx,
+            app_id: app_id.to_string(),
+            app_name: done.app_name,
+            app_kind: done.app_kind,
+            metric: metric.to_string(),
+            kind: done.kind,
+            peak_value: done.peak,
+            baseline_value: done.baseline,
+            duration_secs: done.duration_secs,
+        };
+        seg.spikes.push(ev.clone());
+        if seg.spikes.len() > 200 {
+            seg.spikes.remove(0);
+            for p in self.pending_spikes.values_mut() {
+                if let Some(i) = p.recorded_idx {
+                    p.recorded_idx = i.checked_sub(1);
+                }
+            }
+        }
+        let idx = seg.spikes.len() - 1;
+        if let Some(app) = seg.apps.get_mut(app_id) {
+            app.spike_count += 1;
+        }
+        Some((ev, idx))
+    }
+}
+
+/// Build compact trend points for pinned/focused apps when a session ends.
+pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
+    if !rules.track_trends {
+        return Vec::new();
+    }
+    let active = session.active_secs();
+    if active < 30.0 {
+        return Vec::new();
+    }
+    let merged = session.merged_apps();
+    let battery = session.merged_battery();
+    let avg_watts = battery.avg_watts();
+    let mut out = Vec::new();
+    for (id, app) in &merged {
+        if rules.ignored.contains(id)
+            || (app.kind == AppKind::System && rules.ignored.contains("group:system"))
+        {
+            continue;
+        }
+        let tracked = rules.pinned.contains(id)
+            || rules.focused.contains(id)
+            || (app.kind == AppKind::System && rules.pinned.contains("group:system"));
+        if !tracked {
+            continue;
+        }
+        let cpu_per_hr = app.cpu_secs * (3600.0 / active);
+        out.push(TrendPoint {
+            ts: session.end_ts.max(session.start_ts),
+            session_id: session.id.clone(),
+            session_label: session.label.clone(),
+            app_id: id.clone(),
+            app_name: app.name.clone(),
+            active_secs: active,
+            cpu_avg_pct: app.cpu_avg_pct(active),
+            cpu_secs_per_hour: cpu_per_hr,
+            gpu_avg_pct: app.gpu_avg_pct(active),
+            ram_peak_bytes: app.ram_peak_bytes,
+            wakeups_per_sec: app.wakeups_per_sec(),
+            spikes: app.spike_count,
+            battery_avg_watts: avg_watts,
+        });
+    }
+    out
+}
+
+/// Compare a baseline session against one or more target sessions.
+/// Returns per-session metadata and rich per-app series (CPU %, CPU/hr, GPU %, peak RAM, ctx/s, spikes).
+pub fn compare_sessions_multi(base: &Session, targets: &[&Session]) -> Value {
+    let base_secs = base.active_secs().max(1.0);
+    let base_apps = base.merged_apps();
+    let base_bat = base.merged_battery();
+
+    let mut target_data: Vec<(&Session, f64, BTreeMap<String, AppMetrics>)> = Vec::new();
+    let mut all_ids: BTreeMap<String, (String, AppKind)> = BTreeMap::new();
+    for (id, a) in &base_apps {
+        all_ids.insert(id.clone(), (a.name.clone(), a.kind.clone()));
+    }
+    for &t in targets {
+        let secs = t.active_secs().max(1.0);
+        let apps = t.merged_apps();
+        for (id, a) in &apps {
+            all_ids
+                .entry(id.clone())
+                .or_insert_with(|| (a.name.clone(), a.kind.clone()));
+        }
+        target_data.push((t, secs, apps));
+    }
+
+    let sess_meta = |s: &Session, secs: f64| -> Value {
+        let bat = s.merged_battery();
+        obj([
+            ("id", Value::Str(s.id.clone())),
+            ("label", Value::Str(s.label.clone())),
+            ("start_ts", Value::Num(s.start_ts as f64)),
+            ("active_secs", Value::Num(round1(secs))),
+            ("segment_count", Value::Num(s.segments.len() as f64)),
+            ("spike_count", Value::Num(s.all_spikes().len() as f64)),
+            (
+                "avg_watts",
+                bat.avg_watts()
+                    .map_or(Value::Null, |w| Value::Num(round2(w))),
+            ),
+            (
+                "drain_pct",
+                bat.drain_pct()
+                    .map_or(Value::Null, |d| Value::Num(round1(d))),
+            ),
+        ])
+    };
+
+    let mut rows = Vec::new();
+    for (id, (name, kind)) in all_ids {
+        let b = base_apps.get(&id);
+        let b_cpu_hr = b.map_or(0.0, |a| a.cpu_secs * 3600.0 / base_secs);
+        let b_cpu_avg = b.map_or(0.0, |a| a.cpu_avg_pct(base_secs));
+        let b_gpu_avg = b.map_or(0.0, |a| a.gpu_avg_pct(base_secs));
+        let b_ram_peak = b.map_or(0, |a| a.ram_peak_bytes);
+        let b_wake = b.map_or(0.0, |a| a.wakeups_per_sec());
+        let b_spikes = b.map_or(0, |a| a.spike_count);
+
+        let mut max_impact = 0.0f64;
+        let mut target_entries = Vec::new();
+        let mut first_cpu_hr = 0.0;
+        let mut first_cpu_avg = 0.0;
+        let mut first_gpu_avg = 0.0;
+        let mut first_ram_peak = 0u64;
+        let mut first_wake = 0.0;
+        let mut first_spikes = 0u32;
+        let mut first_cpu_ch: Option<f64> = None;
+        let mut first_wake_ch: Option<f64> = None;
+
+        for (idx, (tsess, tsecs, tapps)) in target_data.iter().enumerate() {
+            let n = tapps.get(&id);
+            let n_cpu_hr = n.map_or(0.0, |a| a.cpu_secs * 3600.0 / *tsecs);
+            let n_cpu_avg = n.map_or(0.0, |a| a.cpu_avg_pct(*tsecs));
+            let n_gpu_avg = n.map_or(0.0, |a| a.gpu_avg_pct(*tsecs));
+            let n_ram_peak = n.map_or(0, |a| a.ram_peak_bytes);
+            let n_wake = n.map_or(0.0, |a| a.wakeups_per_sec());
+            let n_spikes = n.map_or(0, |a| a.spike_count);
+
+            let cpu_ch = pct_change_clean(b_cpu_hr, n_cpu_hr, 10.0);
+            let ram_delta = n_ram_peak as i64 - b_ram_peak as i64;
+            let wake_ch = pct_change_clean(b_wake, n_wake, 2.0);
+
+            let ram_gb_diff = (ram_delta.unsigned_abs() as f64) / (1024.0 * 1024.0 * 1024.0);
+            let impact = (n_cpu_avg - b_cpu_avg).abs() * 8.0
+                + (n_gpu_avg - b_gpu_avg).abs() * 5.0
+                + ram_gb_diff * 6.0
+                + (n_spikes as f64 - b_spikes as f64).abs() * 2.0
+                + (n_cpu_hr - b_cpu_hr).abs() * 0.05;
+            if impact > max_impact {
+                max_impact = impact;
+            }
+
+            if idx == 0 {
+                first_cpu_hr = n_cpu_hr;
+                first_cpu_avg = n_cpu_avg;
+                first_gpu_avg = n_gpu_avg;
+                first_ram_peak = n_ram_peak;
+                first_wake = n_wake;
+                first_spikes = n_spikes;
+                first_cpu_ch = cpu_ch;
+                first_wake_ch = wake_ch;
+            }
+
+            target_entries.push(obj([
+                ("session_id", Value::Str(tsess.id.clone())),
+                ("cpu_secs_hr", Value::Num(round1(n_cpu_hr))),
+                ("cpu_avg_pct", Value::Num(round2(n_cpu_avg))),
+                (
+                    "cpu_change_pct",
+                    cpu_ch.map_or(Value::Null, |v| Value::Num(round1(v))),
+                ),
+                ("gpu_avg_pct", Value::Num(round2(n_gpu_avg))),
+                ("ram_peak_bytes", Value::Num(n_ram_peak as f64)),
+                ("ram_delta_bytes", Value::Num(ram_delta as f64)),
+                ("wakeups_sec", Value::Num(round2(n_wake))),
+                (
+                    "wake_change_pct",
+                    wake_ch.map_or(Value::Null, |v| Value::Num(round1(v))),
+                ),
+                ("spikes", Value::Num(n_spikes as f64)),
+            ]));
+        }
+
+        let first_ram_delta = first_ram_peak as i64 - b_ram_peak as i64;
+        rows.push((
+            max_impact,
+            obj([
+                ("id", Value::Str(id)),
+                ("name", Value::Str(name)),
+                ("kind", Value::Str(kind.as_str().into())),
+                ("base_cpu_secs_hr", Value::Num(round1(b_cpu_hr))),
+                ("new_cpu_secs_hr", Value::Num(round1(first_cpu_hr))),
+                (
+                    "cpu_change_pct",
+                    first_cpu_ch.map_or(Value::Null, |v| Value::Num(round1(v))),
+                ),
+                ("base_cpu_avg_pct", Value::Num(round2(b_cpu_avg))),
+                ("new_cpu_avg_pct", Value::Num(round2(first_cpu_avg))),
+                ("base_gpu_avg_pct", Value::Num(round2(b_gpu_avg))),
+                ("new_gpu_avg_pct", Value::Num(round2(first_gpu_avg))),
+                ("base_ram_peak_bytes", Value::Num(b_ram_peak as f64)),
+                ("new_ram_peak_bytes", Value::Num(first_ram_peak as f64)),
+                ("ram_delta_bytes", Value::Num(first_ram_delta as f64)),
+                ("base_wakeups_sec", Value::Num(round2(b_wake))),
+                ("new_wakeups_sec", Value::Num(round2(first_wake))),
+                (
+                    "wake_change_pct",
+                    first_wake_ch.map_or(Value::Null, |v| Value::Num(round1(v))),
+                ),
+                ("base_spikes", Value::Num(b_spikes as f64)),
+                ("new_spikes", Value::Num(first_spikes as f64)),
+                ("targets", Value::Arr(target_entries)),
+            ]),
+        ));
+    }
+
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let app_rows: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+
+    let first_target = target_data.first();
+    let targets_meta: Vec<Value> = target_data
+        .iter()
+        .map(|(s, secs, _)| sess_meta(s, *secs))
+        .collect();
+
+    obj([
+        ("baseline", sess_meta(base, base_secs)),
+        ("targets", Value::Arr(targets_meta)),
+        ("base_id", Value::Str(base.id.clone())),
+        ("base_label", Value::Str(base.label.clone())),
+        ("base_active_secs", Value::Num(round1(base_secs))),
+        (
+            "new_id",
+            Value::Str(first_target.map_or_else(String::new, |(s, _, _)| s.id.clone())),
+        ),
+        (
+            "new_label",
+            Value::Str(first_target.map_or_else(String::new, |(s, _, _)| s.label.clone())),
+        ),
+        (
+            "new_active_secs",
+            Value::Num(round1(first_target.map_or(0.0, |(_, secs, _)| *secs))),
+        ),
+        (
+            "base_avg_watts",
+            base_bat
+                .avg_watts()
+                .map_or(Value::Null, |w| Value::Num(round2(w))),
+        ),
+        (
+            "new_avg_watts",
+            first_target
+                .and_then(|(s, _, _)| s.merged_battery().avg_watts())
+                .map_or(Value::Null, |w| Value::Num(round2(w))),
+        ),
+        ("apps", Value::Arr(app_rows)),
+    ])
+}
+
+/// Only report percentage change when the baseline value was meaningfully non-zero,
+/// preventing absurd "+161657%" ratios when an idle app becomes active.
+fn pct_change_clean(before: f64, after: f64, min_base: f64) -> Option<f64> {
+    if before < min_base {
+        return None;
+    }
+    Some(((after - before) / before) * 100.0)
+}
+
+/// Produce a plain-text report with local username, hostname, and home path redacted.
+/// Users should still review the report before sharing publicly.
+pub fn format_report(
+    session: &Session,
+    rules: &Rules,
+    segment_indices: Option<&[usize]>,
+) -> String {
+    let user = env::var("USER")
+        .ok()
+        .or_else(|| env::var("LOGNAME").ok())
+        .filter(|s| !s.is_empty());
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| fs::read_to_string("/etc/hostname"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
+    format_report_with_redactions(
+        session,
+        rules,
+        segment_indices,
+        user.as_deref(),
+        host.as_deref(),
+        home.as_deref(),
+    )
+}
+
+pub fn format_report_with_redactions(
+    session: &Session,
+    rules: &Rules,
+    segment_indices: Option<&[usize]>,
+    user: Option<&str>,
+    host: Option<&str>,
+    home: Option<&str>,
+) -> String {
+    let mut redactions: Vec<(String, &'static str)> = Vec::new();
+    if let Some(h) = home
+        && h.len() >= 3
+    {
+        redactions.push((h.to_string(), "~"));
+    }
+    if let Some(h) = host
+        && h.len() >= 3
+    {
+        redactions.push((h.to_string(), "<host>"));
+    }
+    if let Some(u) = user
+        && u.len() >= 3
+    {
+        redactions.push((u.to_string(), "<user>"));
+    }
+    // Longest needles first so `/home/alice` or `alice-desktop` match before `alice`.
+    redactions.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let scrub = |s: &str| scrub_case_insensitive(s, &redactions);
+
+    let mut out = String::new();
+    let title = if session.label.is_empty() {
+        format!("Culprit session {}", session.id)
+    } else {
+        format!("Culprit session {} ({})", session.id, scrub(&session.label))
+    };
+    out.push_str(&title);
+    out.push('\n');
+
+    let valid_indices: Vec<usize> = segment_indices
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .filter(|&i| i < session.segments.len())
+        .collect();
+
+    let (active, apps, spikes, bat) = if valid_indices.len() == 1 {
+        let idx = valid_indices[0];
+        let seg = &session.segments[idx];
+        out.push_str(&format!(
+            "Part #{}/{} ({}) · Active {}\n",
+            idx + 1,
+            session.segments.len(),
+            seg.cut_reason,
+            fmt_duration(seg.active_secs)
+        ));
+        (
+            seg.active_secs,
+            seg.apps.clone(),
+            seg.spikes.clone(),
+            seg.battery.clone(),
+        )
+    } else if valid_indices.len() > 1 && valid_indices.len() < session.segments.len() {
+        let (a_secs, m_apps, m_spikes, m_bat) = session.merged_subset(&valid_indices);
+        let nums: Vec<String> = valid_indices
+            .iter()
+            .map(|i| format!("#{}", i + 1))
+            .collect();
+        out.push_str(&format!(
+            "Parts {} of {} · Active {}\n",
+            nums.join(", "),
+            session.segments.len(),
+            fmt_duration(a_secs)
+        ));
+        (a_secs, m_apps, m_spikes, m_bat)
+    } else {
+        out.push_str(&format!(
+            "Whole session ({} part{}) · Active {}\n",
+            session.segments.len(),
+            if session.segments.len() == 1 { "" } else { "s" },
+            fmt_duration(session.active_secs())
+        ));
+        (
+            session.active_secs(),
+            session.merged_apps(),
+            session.all_spikes(),
+            session.merged_battery(),
+        )
+    };
+
+    if bat.present {
+        let watts = bat.avg_watts().map_or("-".into(), |w| format!("{w:.1} W"));
+        let drain = bat.drain_pct().map_or("-".into(), |d| format!("-{d:.0}%"));
+        let sleep_s = if bat.sleep_drain_pct >= 0.5 {
+            format!(" · Sleep -{:.0}%", bat.sleep_drain_pct)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("Battery: {drain}{sleep_s} · Avg {watts}\n"));
+    }
+
+    let ignore_sys = rules.ignored.contains("group:system");
+    let shares = compute_battery_shares(&apps, &bat);
+    let mut list: Vec<&AppMetrics> = apps
+        .values()
+        .filter(|a| !rules.ignored.contains(&a.id) && !(ignore_sys && a.kind == AppKind::System))
+        .collect();
+    list.sort_by(|a, b| b.cpu_secs.total_cmp(&a.cpu_secs));
+
+    out.push_str("\nTop apps (CPU % is of all cores combined):\n");
+    for a in list.into_iter().take(20) {
+        let tag = match a.kind {
+            AppKind::OpenDeckPlugin => " [OpenDeck]",
+            AppKind::OpenDeckHost => " [OpenDeck Host]",
+            _ => "",
+        };
+        let bat_s = shares
+            .get(&a.id)
+            .map(|p| format!(" · ~{p:.0}% battery"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} ctx/s{bat_s}\n",
+            scrub(&a.name),
+            a.cpu_avg_pct(active),
+            fmt_duration(a.cpu_secs),
+            a.cpu_peak_pct,
+            fmt_bytes(a.ram_avg_bytes()),
+            fmt_bytes(a.ram_peak_bytes),
+            a.gpu_avg_pct(active),
+            a.wakeups_per_sec(),
+        ));
+    }
+
+    let visible_spikes: Vec<&SpikeEvent> = spikes
+        .iter()
+        .filter(|sp| {
+            !rules.ignored.contains(&sp.app_id) && !(ignore_sys && sp.app_kind == AppKind::System)
+        })
+        .collect();
+
+    if !visible_spikes.is_empty() {
+        out.push_str(&format!("\nSpikes ({}):\n", visible_spikes.len()));
+        for sp in visible_spikes.iter().rev().take(20) {
+            out.push_str(&format!(
+                "- [part #{}] {} {} {:.0}% ({}) for {:.0}s\n",
+                sp.segment_idx + 1,
+                scrub(&sp.app_name),
+                sp.metric.to_uppercase(),
+                sp.peak_value,
+                sp.kind,
+                sp.duration_secs
+            ));
+        }
+    }
+    out
+}
+
+fn scrub_case_insensitive(input: &str, redactions: &[(String, &str)]) -> String {
+    let mut cur = input.to_string();
+    for (needle, repl) in redactions {
+        if needle.is_empty() {
+            continue;
+        }
+        let needle_low = needle.to_lowercase();
+        if needle_low.len() != needle.len() {
+            // Non-ASCII case folding fallback: exact match.
+            cur = cur.replace(needle.as_str(), repl);
+            continue;
+        }
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0;
+        let bytes = cur.as_bytes();
+        let n_bytes = needle_low.as_bytes();
+        while i < bytes.len() {
+            if i + n_bytes.len() <= bytes.len()
+                && bytes[i..i + n_bytes.len()]
+                    .iter()
+                    .zip(n_bytes.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                out.push_str(repl);
+                i += n_bytes.len();
+            } else {
+                let ch = cur[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        cur = out;
+    }
+    cur
+}
+
+pub fn fmt_duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+pub fn fmt_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else {
+        format!("{:.0} MB", bytes as f64 / MIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::ResolvedApp;
+    use crate::sensors::{BatteryReading, DrmUsage, ProcSample, XeEngineCounter};
+
+    fn make_proc(
+        comm: &str,
+        id: &str,
+        name: &str,
+        kind: AppKind,
+        ticks: u64,
+        rss: u64,
+    ) -> ProcSample {
+        ProcSample {
+            comm: comm.into(),
+            starttime: 100,
+            app: ResolvedApp {
+                id: id.into(),
+                name: name.into(),
+                icon: "".into(),
+                kind,
+            },
+            cpu_ticks: ticks,
+            rss_bytes: rss,
+            wakeups: ticks * 2,
+            io_read_bytes: 0,
+            io_write_bytes: 0,
+            drm: Some(DrmUsage::default()),
+            fd_count: None,
+            threads: vec![],
+        }
+    }
+
+    fn make_snap(
+        boottime: f64,
+        total_ticks: u64,
+        plasma_pid: Option<u32>,
+        app_ticks: u64,
+        rss: u64,
+    ) -> SystemSnapshot {
+        let mut procs = HashMap::new();
+        procs.insert(
+            (42, 100),
+            make_proc(
+                "weather",
+                "opendeck:weather",
+                "Weather",
+                AppKind::OpenDeckPlugin,
+                app_ticks,
+                rss,
+            ),
+        );
+        let live_keys = procs.keys().copied().collect();
+        SystemSnapshot {
+            boottime_secs: boottime,
+            cpu_total_ticks: total_ticks,
+            cpu_cores: 4,
+            plasma_pid,
+            battery: BatteryReading::default(),
+            live_keys,
+            procs,
+        }
+    }
+
+    fn empty_session(id: &str) -> Session {
+        Session {
+            id: id.into(),
+            label: "".into(),
+            keep: false,
+            state: "recording".into(),
+            persistent: true,
+            inhibit_sleep: false,
+            start_ts: 1000,
+            end_ts: 1000,
+            until_ts: 0,
+            has_battery: false,
+            segments: vec![Segment::new(0, 1000, "start")],
+        }
+    }
+
+    #[test]
+    fn reports_spike_once_when_min_secs_reached_updates_live_and_closes_on_exit() {
+        let rules = Rules {
+            anomaly_cpu_pct: 4.5,
+            spike_min_secs: 2.0,
+            ..Default::default()
+        };
+        let mut eng = SessionEngine::new(empty_session("spike-live"), 100.0, BTreeMap::new());
+
+        let mut bt = 100.0;
+        let mut tot = 1000u64;
+        let mut app = 10u64;
+        let mut ts = 1000u64;
+        eng.ingest(
+            make_snap(bt, tot, Some(500), app, 10_000_000),
+            ts,
+            1.0,
+            true,
+            &rules,
+        );
+        for _ in 0..6 {
+            bt += 1.0;
+            tot += 400;
+            app += 1;
+            ts += 1;
+            eng.ingest(
+                make_snap(bt, tot, Some(500), app, 10_000_000),
+                ts,
+                1.0,
+                true,
+                &rules,
+            );
+        }
+
+        // Tick 1 of spike (duration 1s < min_secs 2s): not reported yet
+        bt += 1.0;
+        tot += 400;
+        app += 25; // 6.25%
+        ts += 1;
+        let r1 = eng.ingest(
+            make_snap(bt, tot, Some(500), app, 10_000_000),
+            ts,
+            1.0,
+            true,
+            &rules,
+        );
+        assert!(r1.new_spikes.is_empty());
+        assert!(eng.session.all_spikes().is_empty());
+
+        // Tick 2 of spike (duration 2s == min_secs): reported ONCE right away!
+        bt += 1.0;
+        tot += 400;
+        app += 30; // 7.5%
+        ts += 1;
+        let r2 = eng.ingest(
+            make_snap(bt, tot, Some(500), app, 10_000_000),
+            ts,
+            1.0,
+            true,
+            &rules,
+        );
+        assert_eq!(r2.new_spikes.len(), 1);
+        assert_eq!(eng.session.all_spikes().len(), 1);
+        assert!((eng.session.all_spikes()[0].duration_secs - 2.0).abs() < 0.05);
+
+        // Tick 3 of same spike (higher peak 12.5%): updates in place, no second spike!
+        bt += 1.0;
+        tot += 400;
+        app += 50; // 12.5%
+        ts += 1;
+        let r3 = eng.ingest(
+            make_snap(bt, tot, Some(500), app, 10_000_000),
+            ts,
+            1.0,
+            true,
+            &rules,
+        );
+        assert!(r3.new_spikes.is_empty());
+        assert_eq!(eng.session.all_spikes().len(), 1);
+        assert!((eng.session.all_spikes()[0].duration_secs - 3.0).abs() < 0.05);
+        assert!(eng.session.all_spikes()[0].peak_value > 12.0);
+
+        // App disappears: pending spike is closed cleanly without duplicating
+        bt += 1.0;
+        tot += 400;
+        ts += 1;
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: bt,
+                cpu_total_ticks: tot,
+                cpu_cores: 4,
+                plasma_pid: Some(500),
+                battery: BatteryReading::default(),
+                live_keys: HashSet::new(),
+                procs: HashMap::new(),
+            },
+            ts,
+            1.0,
+            true,
+            &rules,
+        );
+        assert!(eng.pending_spikes.is_empty());
+        assert_eq!(eng.session.all_spikes().len(), 1);
+    }
+
+    #[test]
+    fn cut_segment_respects_min_secs_and_does_not_flush_subthreshold_spikes() {
+        let rules = Rules {
+            cpu_spike_pct: 20.0,
+            spike_min_secs: 3.0,
+            ..Default::default()
+        };
+        let mut eng = SessionEngine::new(empty_session("cut-min"), 100.0, BTreeMap::new());
+        eng.ingest(
+            make_snap(100.0, 1000, Some(500), 10, 10_000_000),
+            1000,
+            1.0,
+            true,
+            &rules,
+        );
+        // 1-second spike (below 3s min_secs)
+        eng.ingest(
+            make_snap(101.0, 1400, Some(500), 150, 10_000_000),
+            1001,
+            1.0,
+            true,
+            &rules,
+        );
+        // Sleep cut happens before min_secs reached
+        eng.ingest(
+            make_snap(700.0, 1400, Some(500), 150, 10_000_000),
+            1600,
+            1.0,
+            true,
+            &rules,
+        );
+        assert_eq!(eng.session.segments.len(), 2);
+        assert!(eng.session.all_spikes().is_empty());
+    }
+
+    #[test]
+    fn newly_spawned_process_counts_from_zero_ticks() {
+        let rules = Rules::default();
+        let mut eng = SessionEngine::new(empty_session("new-proc"), 100.0, BTreeMap::new());
+        // Baseline at boottime 100.0s (= 10_000 ticks at 100 Hz)
+        eng.ingest(
+            make_snap(100.0, 10_000, Some(1), 50, 10_000_000),
+            1000,
+            1.0,
+            true,
+            &rules,
+        );
+
+        // Next tick at 101.0s: a brand new compiler process started at tick 10_010 (after 10_000)
+        // and already burned 200 ticks out of 400 total CPU ticks (= 50% CPU)!
+        let mut procs = HashMap::new();
+        let mut burst = make_proc("rustc", "app:rustc", "Rustc", AppKind::App, 200, 50_000_000);
+        burst.starttime = 10_010;
+        procs.insert((77, 10_010), burst);
+        let live_keys = procs.keys().copied().collect();
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 101.0,
+                cpu_total_ticks: 10_400,
+                cpu_cores: 4,
+                plasma_pid: Some(1),
+                battery: BatteryReading::default(),
+                live_keys,
+                procs,
+            },
+            1001,
+            1.0,
+            true,
+            &rules,
+        );
+        let rustc = eng.session.segments[0].apps.get("app:rustc").unwrap();
+        assert!(
+            (rustc.cpu_peak_pct - 50.0).abs() < 0.5,
+            "got {}",
+            rustc.cpu_peak_pct
+        );
+        assert!((rustc.cpu_secs - 2.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn tracks_culprit_self_and_intel_xe_gpu_cycles_and_gtt() {
+        let rules = Rules::default();
+        let mut eng = SessionEngine::new(empty_session("xe-self"), 100.0, BTreeMap::new());
+
+        let mut drm1 = DrmUsage {
+            has_drm: true,
+            gtt_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        };
+        drm1.xe_engines.insert(
+            "rcs".into(),
+            XeEngineCounter {
+                cycles: 1_000_000,
+                total_cycles: 10_000_000,
+                capacity: 1,
+            },
+        );
+        drm1.xe_engines.insert(
+            "vcs".into(),
+            XeEngineCounter {
+                cycles: 500_000,
+                total_cycles: 10_000_000,
+                capacity: 2,
+            },
+        );
+
+        let mut p1 = make_proc("video", "app:video", "Video", AppKind::App, 10, 100_000_000);
+        p1.drm = Some(drm1);
+        let c1 = make_proc(
+            "culprit",
+            "app:culprit",
+            "Culprit",
+            AppKind::App,
+            5,
+            4_000_000,
+        );
+        let mut procs1 = HashMap::new();
+        procs1.insert((10, 100), p1);
+        procs1.insert((11, 100), c1);
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 50.0,
+                cpu_total_ticks: 1000,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading::default(),
+                live_keys: procs1.keys().copied().collect(),
+                procs: procs1,
+            },
+            1000,
+            2.0,
+            true,
+            &rules,
+        );
+
+        // Second tick 2s later: rcs used 500_000 / 2_000_000 (25% of 2s = 0.5s);
+        // vcs (capacity 2) used 800_000 / (2_000_000 * 2) = 20% of 2s = 0.4s.
+        let mut drm2 = DrmUsage {
+            has_drm: true,
+            gtt_bytes: 384 * 1024 * 1024,
+            ..Default::default()
+        };
+        drm2.xe_engines.insert(
+            "rcs".into(),
+            XeEngineCounter {
+                cycles: 1_500_000,
+                total_cycles: 12_000_000,
+                capacity: 1,
+            },
+        );
+        drm2.xe_engines.insert(
+            "vcs".into(),
+            XeEngineCounter {
+                cycles: 1_300_000,
+                total_cycles: 12_000_000,
+                capacity: 2,
+            },
+        );
+        let mut p2 = make_proc("video", "app:video", "Video", AppKind::App, 20, 100_000_000);
+        p2.drm = Some(drm2);
+        let c2 = make_proc(
+            "culprit",
+            "app:culprit",
+            "Culprit",
+            AppKind::App,
+            7,
+            4_000_000,
+        );
+        let mut procs2 = HashMap::new();
+        procs2.insert((10, 100), p2);
+        procs2.insert((11, 100), c2);
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 52.0,
+                cpu_total_ticks: 1800,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading::default(),
+                live_keys: procs2.keys().copied().collect(),
+                procs: procs2,
+            },
+            1002,
+            2.0,
+            true,
+            &rules,
+        );
+
+        let video = eng.session.segments[0].apps.get("app:video").unwrap();
+        assert!((video.gpu_engines.gfx_secs - 0.5).abs() < 0.01);
+        assert!((video.gpu_engines.video_secs - 0.4).abs() < 0.01);
+        assert!((video.gpu_peak_pct - 45.0).abs() < 0.5);
+        assert_eq!(video.vram_peak_bytes, 0);
+        assert_eq!(video.gtt_peak_bytes, 384 * 1024 * 1024);
+
+        // Culprit itself is visible instead of hidden!
+        assert!(eng.session.segments[0].apps.contains_key("app:culprit"));
+    }
+
+    #[test]
+    fn unknown_drm_does_not_reset_counters_and_live_keys_prunes_in_focus_only() {
+        let rules = Rules {
+            focus_only: true,
+            ..Default::default()
+        };
+        let mut eng = SessionEngine::new(empty_session("drm-none"), 100.0, BTreeMap::new());
+
+        // Tick 1: app has 10s of gfx_ns
+        let mut p1 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 10, 50_000_000);
+        p1.drm = Some(DrmUsage {
+            has_drm: true,
+            gfx_ns: 10_000_000_000,
+            ..Default::default()
+        });
+        let p_other = make_proc("temp", "app:temp", "Temp", AppKind::App, 1, 1_000_000);
+        let mut procs1 = HashMap::new();
+        procs1.insert((1, 100), p1);
+        procs1.insert((2, 100), p_other);
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 10.0,
+                cpu_total_ticks: 1000,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading::default(),
+                live_keys: procs1.keys().copied().collect(),
+                procs: procs1,
+            },
+            1000,
+            1.0,
+            true,
+            &rules,
+        );
+
+        // Tick 2 (focus_only partial scan): DRM is None (not read) and PID 2 exited (missing from live_keys)
+        let mut p2 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 11, 50_000_000);
+        p2.drm = None;
+        let mut procs2 = HashMap::new();
+        procs2.insert((1, 100), p2);
+        let mut live2 = HashSet::new();
+        live2.insert((1, 100));
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 11.0,
+                cpu_total_ticks: 1400,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading::default(),
+                live_keys: live2,
+                procs: procs2,
+            },
+            1001,
+            1.0,
+            false,
+            &rules,
+        );
+        // PID 2 must be pruned from prev_procs even though is_full_scan == false!
+        assert!(!eng.prev_procs.contains_key(&(2, 100)));
+
+        // Tick 3: DRM read again, gfx_ns only grew by 100ms (not 10.1s!)
+        let mut p3 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 12, 50_000_000);
+        p3.drm = Some(DrmUsage {
+            has_drm: true,
+            gfx_ns: 10_100_000_000,
+            ..Default::default()
+        });
+        let mut procs3 = HashMap::new();
+        procs3.insert((1, 100), p3);
+        eng.ingest(
+            SystemSnapshot {
+                boottime_secs: 12.0,
+                cpu_total_ticks: 1800,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading::default(),
+                live_keys: procs3.keys().copied().collect(),
+                procs: procs3,
+            },
+            1002,
+            1.0,
+            true,
+            &rules,
+        );
+        let app = eng.session.segments[0].apps.get("app:gpu").unwrap();
+        assert!(
+            app.gpu_peak_pct < 15.0,
+            "must not fake 100% spike, got {}",
+            app.gpu_peak_pct
+        );
+    }
+
+    #[test]
+    fn battery_excludes_sleep_drain_and_plugged_in_work_from_app_shares() {
+        let rules = Rules::default();
+        let mut eng = SessionEngine::new(empty_session("bat"), 100.0, BTreeMap::new());
+
+        let snap_with = |bt: f64, tot: u64, heavy_t: u64, light_t: u64, cap: f64, disch: bool| {
+            let mut procs = HashMap::new();
+            procs.insert(
+                (1, 100),
+                make_proc(
+                    "heavy",
+                    "app:heavy",
+                    "Heavy",
+                    AppKind::App,
+                    heavy_t,
+                    10_000_000,
+                ),
+            );
+            procs.insert(
+                (2, 100),
+                make_proc(
+                    "light",
+                    "app:light",
+                    "Light",
+                    AppKind::App,
+                    light_t,
+                    10_000_000,
+                ),
+            );
+            SystemSnapshot {
+                boottime_secs: bt,
+                cpu_total_ticks: tot,
+                cpu_cores: 4,
+                plasma_pid: None,
+                battery: BatteryReading {
+                    present: true,
+                    capacity_pct: Some(cap),
+                    watts: if disch { Some(12.0) } else { None },
+                    discharging: disch,
+                },
+                live_keys: procs.keys().copied().collect(),
+                procs,
+            }
+        };
+
+        // Part 1: plugged in! Heavy burns 200 ticks while AC powered (must NOT count toward battery share).
+        eng.ingest(
+            snap_with(10.0, 1000, 0, 0, 100.0, false),
+            1000,
+            1.0,
+            true,
+            &rules,
+        );
+        eng.ingest(
+            snap_with(11.0, 1400, 200, 0, 100.0, false),
+            1001,
+            1.0,
+            true,
+            &rules,
+        );
+        // Unplug & drain 100% -> 95% while Light does 50 ticks and Heavy does 0.
+        eng.ingest(
+            snap_with(12.0, 1800, 200, 50, 95.0, true),
+            1002,
+            1.0,
+            true,
+            &rules,
+        );
+
+        // Sleep: battery drops 95% -> 85% while suspended (10% sleep drain).
+        eng.ingest(
+            snap_with(1000.0, 1800, 200, 50, 85.0, true),
+            2000,
+            1.0,
+            true,
+            &rules,
+        );
+        // Part 2: wake up and drain 85% -> 82% (3% active drain) with Light doing 50 ticks.
+        eng.ingest(
+            snap_with(1001.0, 2200, 200, 100, 82.0, true),
+            2001,
+            1.0,
+            true,
+            &rules,
+        );
+
+        let bat = eng.session.merged_battery();
+        assert!(
+            (bat.drain_pct().unwrap() - 8.0).abs() < 0.1,
+            "active drain should be 5+3=8%, got {:?}",
+            bat.drain_pct()
+        );
+        assert!(
+            (bat.sleep_drain_pct - 10.0).abs() < 0.1,
+            "sleep drain should be 10%, got {}",
+            bat.sleep_drain_pct
+        );
+
+        let shares = compute_battery_shares(&eng.session.merged_apps(), &bat);
+        assert!(
+            !shares.contains_key("app:heavy"),
+            "plugged-in work must not get battery share"
+        );
+        assert!((shares["app:light"] - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn report_redacts_username_and_hostname_and_filters_ignored_system() {
+        let mut s = empty_session("rep-1");
+        s.label = "Check alice-desktop in /home/alice/work".into();
+        let mut a = AppMetrics::new(
+            "app:alice-desktop".into(),
+            "Alice-desktop".into(),
+            "".into(),
+            AppKind::App,
+        );
+        a.samples = 5;
+        a.present_secs = 10.0;
+        a.cpu_secs = 2.0;
+        s.segments[0].apps.insert(a.id.clone(), a);
+
+        let mut sys = AppMetrics::new(
+            "sys:bg".into(),
+            "BgDaemon".into(),
+            "".into(),
+            AppKind::System,
+        );
+        sys.samples = 5;
+        sys.present_secs = 10.0;
+        sys.cpu_secs = 1.0;
+        s.segments[0].apps.insert(sys.id.clone(), sys);
+        s.segments[0].spikes.push(SpikeEvent {
+            ts: 1001,
+            segment_idx: 0,
+            app_id: "sys:bg".into(),
+            app_name: "BgDaemon".into(),
+            app_kind: AppKind::System,
+            metric: "cpu".into(),
+            kind: "heavy".into(),
+            peak_value: 40.0,
+            baseline_value: 1.0,
+            duration_secs: 4.0,
+        });
+
+        let mut rules = Rules::default();
+        rules.ignored.insert("group:system".into());
+        let txt = format_report_with_redactions(
+            &s,
+            &rules,
+            None,
+            Some("alice"),
+            Some("alice-desktop"),
+            Some("/home/alice"),
+        );
+        assert!(
+            !txt.to_lowercase().contains("alice"),
+            "leaked username/host:\n{txt}"
+        );
+        assert!(txt.contains("<host>"));
+        assert!(
+            !txt.contains("BgDaemon"),
+            "ignored group:system leaked:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn compares_two_sessions_and_builds_trends() {
+        let mut s1 = Session {
+            id: "old".into(),
+            label: "v1".into(),
+            keep: true,
+            state: "stopped".into(),
+            persistent: true,
+            inhibit_sleep: false,
+            start_ts: 1000,
+            end_ts: 4600,
+            until_ts: 0,
+            has_battery: true,
+            segments: vec![Segment::new(0, 1000, "start")],
+        };
+        s1.segments[0].active_secs = 3600.0;
+        let mut a1 = AppMetrics::new(
+            "app:notesapp".into(),
+            "Notes App".into(),
+            "accessories-text-editor".into(),
+            AppKind::App,
+        );
+        a1.samples = 1800;
+        a1.present_secs = 3600.0;
+        a1.cpu_secs = 20.0;
+        a1.cpu_sum_pct_secs = 3600.0;
+        a1.ram_peak_bytes = 40 * 1024 * 1024;
+        a1.wakeups_total = 3600;
+        s1.segments[0].apps.insert(a1.id.clone(), a1);
+
+        let mut s2 = s1.clone();
+        s2.id = "new".into();
+        s2.label = "v2".into();
+        let a2 = s2.segments[0].apps.get_mut("app:notesapp").unwrap();
+        a2.cpu_secs = 10.0;
+        a2.ram_peak_bytes = 30 * 1024 * 1024;
+
+        let diff = compare_sessions_multi(&s1, &[&s2]);
+        let row = &diff.get("apps").and_then(Value::as_arr).unwrap()[0];
+        assert_eq!(
+            row.get("cpu_change_pct").and_then(Value::as_f64),
+            Some(-50.0)
+        );
+        assert_eq!(
+            row.get("ram_delta_bytes").and_then(Value::as_i64),
+            Some(-10 * 1024 * 1024)
+        );
+        let mut s3 = s2.clone();
+        s3.id = "v3".into();
+        let diff3 = compare_sessions_multi(&s1, &[&s2, &s3]);
+        assert_eq!(
+            diff3.get("targets").and_then(Value::as_arr).unwrap().len(),
+            2
+        );
+
+        let mut rules = Rules::default();
+        rules.pinned.insert("app:notesapp".into());
+        let pts = build_trend_points(&s2, &rules);
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].cpu_secs_per_hour, 10.0);
+
+        // Pinning group:system includes system services in trends; ignoring group:system excludes them.
+        let mut sys = AppMetrics::new(
+            "sys:indexer".into(),
+            "Indexer".into(),
+            "".into(),
+            AppKind::System,
+        );
+        sys.samples = 100;
+        sys.present_secs = 3600.0;
+        sys.cpu_secs = 15.0;
+        s2.segments[0].apps.insert(sys.id.clone(), sys);
+
+        let mut pin_sys = Rules::default();
+        pin_sys.pinned.insert("group:system".into());
+        let sys_pts = build_trend_points(&s2, &pin_sys);
+        assert_eq!(sys_pts.len(), 1);
+        assert_eq!(sys_pts[0].app_id, "sys:indexer");
+
+        let mut ign_sys = Rules::default();
+        ign_sys.pinned.insert("sys:indexer".into());
+        ign_sys.ignored.insert("group:system".into());
+        assert!(build_trend_points(&s2, &ign_sys).is_empty());
+    }
+}

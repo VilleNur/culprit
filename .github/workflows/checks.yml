@@ -1,0 +1,70 @@
+# Tests every push to main. It only reads the repository, has no secrets, uses synthetic /proc and /sys fixtures, and publishes nothing.
+# The QML/Plasma tests in README.md need Plasma 6, which GitHub's runners don't have.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust fmt, clippy, tests (stable + MSRV 1.88) & scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Format check
+        working-directory: core
+        run: cargo +stable fmt --check
+
+      - name: Clippy
+        working-directory: core
+        run: cargo +stable clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests (stable)
+        working-directory: core
+        run: cargo +stable test --all-targets --locked
+
+      - name: Unit tests (MSRV 1.88.0)
+        working-directory: core
+        run: cargo +1.88.0 test --all-targets --locked
+
+      - name: Release build check
+        working-directory: core
+        run: cargo +stable build --release --locked
+
+      - name: Shell script syntax check
+        if: ${{ !cancelled() }}
+        run: |
+          for f in install.sh uninstall.sh docs/make-picture.sh; do
+            bash -n "$f" || exit 1
+          done
+
+  secrets:
+    name: No passwords or keys in the history
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Gitleaks
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .

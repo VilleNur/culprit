@@ -1,0 +1,4 @@
+/core/target/
+PRIVATE.md
+*.plasmoid
+.DS_Store

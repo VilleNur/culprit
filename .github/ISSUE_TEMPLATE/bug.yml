@@ -1,0 +1,28 @@
+name: Bug report
+description: Something doesn't work as the README says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Leave out your name, user name, computer's name, and private app or file names**, also from logs, reports, and pictures.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: What did the widget or `culprit` CLI show, what did you do, and does it happen every time?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: Distribution, Plasma version, GPU driver (amdgpu / xe / i915), desktop or laptop
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Session report or CLI output (optional)
+      description: The *Copy report* button redacts your username, hostname, and home path, but app names and session labels are kept — review it before pasting.
+      render: text
