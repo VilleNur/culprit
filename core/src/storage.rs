@@ -230,6 +230,7 @@ impl Store {
         if let Value::Obj(m) = &mut val {
             m.remove("seen_names");
             m.remove("seen_apps");
+            m.remove("sensitivity"); // follows from the limits
         }
         atomic_write(&self.rules_path(), &val.to_json_pretty())
     }

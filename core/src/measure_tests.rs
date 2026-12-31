@@ -335,6 +335,63 @@ fn clearing_spikes_during_one_keeps_later_spikes_apart() {
 }
 
 #[test]
+fn cleared_spikes_come_back_with_undo_also_during_one() {
+    let mut m = Machine::new("undo");
+    let mut cpu = 0.0;
+    let mut hog = |m: &mut Machine, ticks: u32, busy: bool| {
+        for _ in 0..ticks {
+            cpu += if busy { 4.0 } else { 0.0 };
+            m.process(50, "hog", 1.0, cpu, 2, 2);
+            m.tick(2.0, true);
+        }
+    };
+    hog(&mut m, 4, true);
+    hog(&mut m, 2, false);
+    hog(&mut m, 3, true);
+    assert_eq!(m.app("app:hog").spike_count, 2);
+
+    m.engine.clear_spikes();
+    assert_eq!(m.app("app:hog").spike_count, 0);
+    // The possibility to undo is saved with the running session.
+    let saved = Session::from_json(&m.engine.session.to_json()).unwrap();
+    assert_eq!(
+        saved.segments[0].cleared,
+        m.engine.session.segments[0].cleared
+    );
+
+    hog(&mut m, 2, true);
+    m.engine.restore_spikes();
+    assert_eq!(m.app("app:hog").spike_count, 3);
+    let before = m.engine.session.all_spikes();
+    // The spike still going on keeps growing in its own row, not in an older one.
+    hog(&mut m, 3, true);
+    let after = m.engine.session.all_spikes();
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[..2], before[..2]);
+    assert!(after[2].duration_secs > before[2].duration_secs);
+
+    m.engine.restore_spikes(); // nothing left to undo
+    assert_eq!(m.engine.session.all_spikes().len(), 3);
+    m.engine.clear_spikes();
+    m.engine.session.forget_cleared();
+    assert_eq!(m.engine.session.restore_spikes(), 0);
+}
+
+#[test]
+fn sensitivity_follows_from_the_limits() {
+    let mut r = Rules::default();
+    assert_eq!(r.sensitivity(), "normal");
+    for name in ["low", "high", "normal"] {
+        assert!(r.set_sensitivity(name));
+        // The limits have to survive being saved and read, which keeps them in range.
+        assert_eq!(Rules::from_json(&r.to_json()).sensitivity(), name);
+    }
+    assert!(!r.set_sensitivity("custom"));
+    r.spike_min_secs = 3.0;
+    assert_eq!(r.sensitivity(), "custom");
+}
+
+#[test]
 fn sleep_loss_counts_only_between_parts_with_a_sleep_between_them() {
     let part = |i: usize, reason: &str, from: f64, to: f64| {
         let mut seg = Segment::new(i, 1000, reason);

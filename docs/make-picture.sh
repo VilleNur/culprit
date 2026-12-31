@@ -9,7 +9,7 @@ id=io.github.villenur.culprit
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-cp -r "plasmoid/$id" "$work/pkg"
+cp -R "plasmoid/$id" "$work/pkg"
 ui="$work/pkg/contents/ui"
 
 # Create a self-contained stub binary that serves neutral made-up session JSON.
@@ -214,7 +214,7 @@ E
 shoot() { # name, color-scheme, Plasma theme, icon theme
     local d="$work/$1"
     mkdir -p "$d"/{config,data/plasma/plasmoids,state,cache}
-    cp -r "$work/pkg" "$d/data/plasma/plasmoids/$id"
+    cp -R "$work/pkg" "$d/data/plasma/plasmoids/$id"
     sed -i "s#OUT)#\"$work/$1.png\")#" "$d/data/plasma/plasmoids/$id/contents/ui/main.qml"
     { cat "/usr/share/color-schemes/$2.colors"; printf '[Icons]\nTheme=%s\n' "$4"; } > "$d/config/kdeglobals"
     printf '[Theme]\nname=%s\n' "$3" > "$d/config/plasmarc"

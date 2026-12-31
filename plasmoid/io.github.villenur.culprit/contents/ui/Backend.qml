@@ -26,7 +26,7 @@ QtObject {
         persistent: true, inhibit_sleep: false, retention_days: 7,
         forget_inactive_days: 30,
         track_trends: true, cpu_spike_pct: 30, gpu_spike_pct: 40,
-        spike_min_secs: 2, anomaly_cpu_pct: 4.5, anomaly_gpu_pct: 12,
+        sensitivity: "normal", spike_min_secs: 2, anomaly_cpu_pct: 4.5, anomaly_gpu_pct: 12,
         notify_spikes: false
     })
     property int historyCount: 0
@@ -157,6 +157,7 @@ QtObject {
     function stop() { runTagged("action", bin + " stop") }
     function reset() { viewedSessionId = ""; selectedSegments = []; runTagged("action", bin + " reset") }
     function clearSpikes() { runTagged("action", bin + " clear-spikes") }
+    function restoreSpikes() { runTagged("action", bin + " restore-spikes") }
 
     function setAppRule(action, appId) {
         runTagged("action", bin + " rules " + action + " " + Logic.shellQuote(appId))
@@ -173,9 +174,8 @@ QtObject {
         runTagged("action", bin + " rules set " + Logic.shellQuote(key) + " " + Logic.shellQuote(String(value)))
     }
 
-    function pruneRules() {
-        runTagged("action", bin + " rules prune --json")
-    }
+    // A session that ends by itself is saved: show it without a Refresh button.
+    onRunningChanged: if (!running && activeViews > 0) { loadHistory(); loadTrends() }
 
     function loadHistory() { runTagged("history", bin + " history list --json") }
     function loadTrends() { runTagged("trends", bin + " trends --json") }
@@ -191,10 +191,6 @@ QtObject {
     function deleteSession(id) {
         if (viewedSessionId === id) viewedSessionId = ""
         runTagged("action", bin + " history delete " + Logic.shellQuote(id))
-    }
-
-    function pruneHistory() {
-        runTagged("action", bin + " history prune --json")
     }
 
     function compareSessions(baseId, targetIds) {

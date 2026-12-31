@@ -49,7 +49,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "extend" => cmd_extend(&store, rest),
         "stop" => cmd_stop(&store),
         "reset" => cmd_reset(&store),
-        "clear-spikes" => cmd_clear_spikes(&store),
+        "clear-spikes" | "restore-spikes" => cmd_clear_spikes(&store, cmd == "restore-spikes"),
         "collect" => cmd_collect(&store, rest),
         "rules" => cmd_rules(&store, rest),
         "history" => cmd_history(&store, rest),
@@ -69,7 +69,7 @@ USAGE:
   culprit status [--session <ID>] [--segment <PARTS>] [--ui-open] [--json]
   culprit start [--for <MIN>] [--until <TS>] [--persistent|--widget-only] [--inhibit-sleep] [--label <TEXT>]
   culprit extend <MIN>
-  culprit stop | reset | clear-spikes
+  culprit stop | reset | clear-spikes | restore-spikes
   culprit rules get | pin <ID> | unpin <ID> | focus <ID> | unfocus <ID> | ignore <ID> | unignore <ID> | forget <ID> | prune
   culprit rules session-focus <ID> | session-unfocus <ID> | session-ignore <ID> | session-unignore <ID>
   culprit rules set <KEY> <VALUE>
@@ -467,11 +467,22 @@ fn cmd_reset(store: &Store) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_clear_spikes(store: &Store) -> Result<(), String> {
+fn cmd_clear_spikes(store: &Store, undo: bool) -> Result<(), String> {
     if store.read_collector_pid().is_some() {
-        store.send_control("clear_spikes", None)?;
+        store.send_control(
+            if undo {
+                "restore_spikes"
+            } else {
+                "clear_spikes"
+            },
+            None,
+        )?;
     } else if let Some(mut sess) = store.load_active() {
-        sess.clear_spikes();
+        if undo {
+            sess.restore_spikes();
+        } else {
+            sess.clear_spikes();
+        }
         store.save_active(&sess)?;
     }
     Ok(())
@@ -676,6 +687,11 @@ fn apply_rule_setting(rules: &mut Rules, key: &str, val: &str) -> Result<(), Str
                 .min(3650)
         }
         "track_trends" => rules.track_trends = parse_bool(val)?,
+        "sensitivity" => {
+            if !rules.set_sensitivity(val) {
+                return Err("sensitivity is low, normal or high".into());
+            }
+        }
         "cpu_spike_pct" => {
             rules.cpu_spike_pct = val
                 .parse::<f64>()
@@ -914,7 +930,7 @@ fn cmd_trends(store: &Store, args: &[String]) -> Result<(), String> {
     } else {
         for p in points.iter().rev().take(25) {
             println!(
-                "{} · {} · CPU/hr {:.1}s ({:.1}%) · peak RAM {} · {:.1} ctx/s",
+                "{} · {} · CPU/hr {:.1}s ({:.1}%) · peak RAM {} · {:.1} wake-ups/s",
                 p.session_id,
                 p.app_name,
                 p.cpu_secs_per_hour,

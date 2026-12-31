@@ -231,6 +231,11 @@ pub fn run_collector(
                     let _ = store.save_active(&engine.session);
                     last_save = Instant::now();
                 }
+                "restore_spikes" => {
+                    engine.restore_spikes();
+                    let _ = store.save_active(&engine.session);
+                    last_save = Instant::now();
+                }
                 "reload_rules" => {
                     rules = store.load_rules();
                 }
@@ -328,6 +333,7 @@ pub fn run_collector(
     // Finalize cleanly.
     let end_ts = now_unix();
     engine.flush_all_pending_spikes(rules.spike_min_secs);
+    engine.session.forget_cleared();
     engine.session.state = "stopped".to_string();
     engine.session.end_ts = end_ts;
     if let Some(last) = engine.session.segments.last_mut() {

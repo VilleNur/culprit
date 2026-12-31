@@ -11,7 +11,6 @@ ColumnLayout {
     id: root
     required property var app
     required property bool hasBattery
-    required property int rowActionStyle // 0 = Inline Pin/Focus/Ignore icons, 1 = Actions menu
     required property bool expanded
     property int normalMs: 2000
     property int focusMs: 500
@@ -190,9 +189,7 @@ ColumnLayout {
             }
         }
 
-        // Default (style 0): Pin, Focus, and Ignore buttons all visible right at the end of the row
         RowLayout {
-            visible: root.rowActionStyle === 0
             spacing: 2
 
             C.ToolButton {
@@ -224,57 +221,6 @@ ColumnLayout {
                 opacity: root.app._ignored ? 1.0 : 0.65
                 tip: Logic.ignoreTip(root.stateOf(root.app))
                 onChosen: always => root.ruleClicked("ignore", root.app.id, root.app.name, always)
-            }
-        }
-
-        // Style 1: Compact Actions menu button
-        C.Button {
-            id: menuBtn
-            visible: root.rowActionStyle === 1
-            text: root.app._ignored ? "Ignored ▾" : (root.app._focused ? "Focused ▾" : (root.app._pinned ? "Pinned ▾" : "Actions ▾"))
-            onClicked: actionMenu.open()
-            C.Menu {
-                id: actionMenu
-                y: menuBtn.height
-                C.MenuItem {
-                    text: root.app._pinned ? "Unpin" : "Pin to top"
-                    icon.name: "pin"
-                    onTriggered: root.pinToggled(root.app.id, !root.app._pinned)
-                }
-                C.MenuSeparator {}
-                C.MenuItem {
-                    visible: !root.isSystemGroup && root.canFocus(root.app)
-                    height: visible ? implicitHeight : 0
-                    text: root.app._focused ? "Stop focusing" : "Focus for this session"
-                    icon.name: "zoom-in-symbolic"
-                    onTriggered: root.ruleClicked("focus", root.app.id, root.app.name, false)
-                }
-                C.MenuItem {
-                    visible: !root.isSystemGroup && root.canFocus(root.app) && !root.app._focusedAlways
-                    height: visible ? implicitHeight : 0
-                    text: "Always focus"
-                    icon.name: "zoom-in-symbolic"
-                    onTriggered: root.ruleClicked("focus", root.app.id, root.app.name, true)
-                }
-                C.MenuSeparator {}
-                C.MenuItem {
-                    text: root.app._ignored ? "Stop ignoring" : "Ignore for this session"
-                    icon.name: root.app._ignored ? "view-visible" : "view-hidden"
-                    onTriggered: root.ruleClicked("ignore", root.app.id, root.app.name, false)
-                }
-                C.MenuItem {
-                    visible: !root.app._ignoredAlways
-                    height: visible ? implicitHeight : 0
-                    text: "Always ignore"
-                    icon.name: "view-hidden"
-                    onTriggered: root.ruleClicked("ignore", root.app.id, root.app.name, true)
-                }
-                C.MenuSeparator {}
-                C.MenuItem {
-                    text: root.expanded ? "Hide details" : "Show details"
-                    icon.name: "help-about-symbolic"
-                    onTriggered: root.toggleExpanded(root.app.id)
-                }
             }
         }
     }
@@ -317,7 +263,7 @@ ColumnLayout {
                         + (Logic.fmtDeltaBytes(root.app.ram_delta_bytes) ? (" · change " + Logic.fmtDeltaBytes(root.app.ram_delta_bytes)) : "")
                         + "\nGPU: avg " + (root.app.gpu_avg_pct || 0).toFixed(2) + "% · peak "
                         + (root.app.gpu_peak_pct || 0).toFixed(1) + "%" + gpuMem
-                        + "\nContext switches: " + (root.app.wakeups_per_sec || 0).toFixed(1) + "/s"
+                        + "\nWake-ups: " + (root.app.wakeups_per_sec || 0).toFixed(1) + "/s"
                         + (root.app._focused ? " (all threads)" : " (main thread)")
                         + " · Disk read / write: "
                         + Logic.fmtBytes(root.app.io_read_bytes) + " / " + Logic.fmtBytes(root.app.io_write_bytes)

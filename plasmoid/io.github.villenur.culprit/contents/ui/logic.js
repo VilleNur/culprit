@@ -375,11 +375,10 @@ function appSubLine(a) {
     if (a.kind === "system_group" && Array.isArray(a._members) && a._members.length > 0) {
         parts.push("Top: " + a._members[0].name);
     }
-    if (a._focused) parts.push("Focused");
     if ((a.cpu_peak_pct || 0) >= 1.0) parts.push("Peak " + Math.round(a.cpu_peak_pct) + "% CPU");
     if ((a.gpu_peak_pct || 0) >= 2.0) parts.push("Peak " + Math.round(a.gpu_peak_pct) + "% GPU");
     if ((a.wakeups_per_sec || 0) >= 5.0 || a._focused) {
-        parts.push((a.wakeups_per_sec || 0).toFixed(1) + " ctx/s");
+        parts.push((a.wakeups_per_sec || 0).toFixed(1) + " wake-ups/s");
     }
     if ((a.spike_count || 0) > 0) {
         parts.push(a.spike_count + (a.spike_count === 1 ? " spike" : " spikes"));
@@ -586,4 +585,49 @@ function formatSelectedSegmentsLabel(selected, segments) {
         return "Parts #" + (sel[0] + 1) + "–#" + (sel[sel.length - 1] + 1) + " of " + total;
     }
     return "Parts " + sel.map(function(n) { return "#" + (n + 1); }).join(", ") + " of " + total;
+}
+
+function sensitivityText(r) {
+    if (!r) return "";
+    return "Catches an app that uses over " + r.cpu_spike_pct + "% CPU or " + r.gpu_spike_pct
+        + "% GPU, or a quiet app that suddenly uses over " + r.anomaly_cpu_pct + "% CPU or "
+        + r.anomaly_gpu_pct + "% GPU, for at least " + r.spike_min_secs + " s.";
+}
+
+// One line per app from the saved trend points: the average of the earlier runs and the latest run.
+function trendLines(points) {
+    var byId = {}, list = [];
+    (points || []).slice().sort(function(a, b) { return a.ts - b.ts; }).forEach(function(p) {
+        if (!byId[p.app_id]) {
+            byId[p.app_id] = { id: p.app_id, runs: [] };
+            list.push(byId[p.app_id]);
+        }
+        byId[p.app_id].name = p.app_name;
+        byId[p.app_id].runs.push(p);
+    });
+    function num(v) { return v < 9.95 ? v.toFixed(1) : String(Math.round(v)); }
+    function arrow(from, to) { return from === to ? to : from + " → " + to; }
+    list.forEach(function(t) {
+        var last = t.runs[t.runs.length - 1], earlier = t.runs.slice(0, -1);
+        function before(key) {
+            return earlier.reduce(function(sum, p) { return sum + (p[key] || 0); }, 0) / earlier.length;
+        }
+        var cpu = num(last.cpu_secs_per_hour || 0), ram = fmtBytes(last.ram_peak_bytes || 0);
+        t.now = last.cpu_secs_per_hour || 0;
+        t.change = 0; // -1 better, 1 worse
+        if (earlier.length > 0) {
+            var was = before("cpu_secs_per_hour");
+            cpu = arrow(num(was), cpu);
+            ram = arrow(fmtBytes(before("ram_peak_bytes")), ram);
+            // Small differences are noise.
+            if (Math.abs(t.now - was) >= Math.max(2, was * 0.15)) t.change = t.now > was ? 1 : -1;
+        }
+        t.text = cpu + " s/hour · " + ram + " · " + t.runs.length + (t.runs.length === 1 ? " run" : " runs");
+        t.details = t.runs.slice(-6).reverse().map(function(p) {
+            return (p.session_label || fmtDateShort(p.ts)) + ": " + num(p.cpu_secs_per_hour || 0) + " s/hour · "
+                + fmtBytes(p.ram_peak_bytes || 0) + " · " + num(p.wakeups_per_sec || 0) + " wake-ups/s";
+        }).join("\n");
+    });
+    list.sort(function(a, b) { return b.now - a.now; });
+    return list;
 }

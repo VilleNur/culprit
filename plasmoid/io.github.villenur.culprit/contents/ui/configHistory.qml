@@ -44,11 +44,6 @@ KCM.SimpleKCM {
             C.Label {
                 text: Backend.historyCount + " saved session(s) · " + Logic.fmtBytes(Backend.storageBytes)
             }
-            C.Button {
-                text: "Remove expired now"
-                icon.name: "edit-clear-history"
-                onClicked: Backend.pruneHistory()
-            }
         }
 
         Hint {

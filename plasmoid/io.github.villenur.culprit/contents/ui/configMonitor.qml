@@ -3,10 +3,13 @@ import QtQuick.Layouts
 import QtQuick.Controls as C
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
+import "logic.js" as Logic
 
 KCM.SimpleKCM {
     id: page
-    property bool unlockSleepRisk: Backend.rules.inhibit_sleep
+    property bool customChosen: false
+    readonly property var levels: ["low", "normal", "high", "custom"]
+    readonly property string level: customChosen ? "custom" : (Backend.rules.sensitivity || "normal")
 
     Component.onCompleted: Backend.refresh()
 
@@ -62,34 +65,53 @@ KCM.SimpleKCM {
         }
 
         Item { Kirigami.FormData.isSection: true }
+        C.ComboBox {
+            Kirigami.FormData.label: "Spike sensitivity"
+            model: ["Low: only big ones", "Normal (default)", "High: small ones too", "Custom"]
+            currentIndex: page.levels.indexOf(page.level)
+            onActivated: index => {
+                page.customChosen = page.levels[index] === "custom"
+                if (!page.customChosen) Backend.setRuleOption("sensitivity", page.levels[index])
+            }
+        }
+        Hint {
+            visible: page.level !== "custom"
+            text: Logic.sensitivityText(Backend.rules)
+        }
         C.SpinBox {
+            visible: page.level === "custom"
             Kirigami.FormData.label: "Heavy CPU spike (%)"
             from: 10; to: 95; stepSize: 5
             value: Math.round(Backend.rules.cpu_spike_pct)
             onValueModified: Backend.setRuleOption("cpu_spike_pct", value)
         }
         C.SpinBox {
+            visible: page.level === "custom"
             Kirigami.FormData.label: "Heavy GPU spike (%)"
             from: 10; to: 95; stepSize: 5
             value: Math.round(Backend.rules.gpu_spike_pct)
             onValueModified: Backend.setRuleOption("gpu_spike_pct", value)
         }
         DecimalSpinBox {
+            visible: page.level === "custom"
             Kirigami.FormData.label: "Sudden CPU jump for quiet apps (%)"
             from: 20; to: 500; stepSize: 5
             value: Math.round((Backend.rules.anomaly_cpu_pct || 4.5) * 10)
             onValueModified: Backend.setRuleOption("anomaly_cpu_pct", (value / 10).toFixed(1))
         }
         Hint {
+            visible: page.level === "custom"
             text: "CPU % is measured across all cores combined (100% = every core at 100%). On a 16-thread CPU, one runaway thread uses about 6.2%, so 4.5% catches single-thread hangs."
         }
         C.SpinBox {
+            visible: page.level === "custom"
             Kirigami.FormData.label: "Sudden GPU jump for quiet apps (%)"
             from: 5; to: 60; stepSize: 1
             value: Math.round(Backend.rules.anomaly_gpu_pct)
             onValueModified: Backend.setRuleOption("anomaly_gpu_pct", value)
         }
         C.SpinBox {
+            visible: page.level === "custom"
             Kirigami.FormData.label: "Minimum spike length (seconds)"
             from: 1; to: 30; stepSize: 1
             value: Math.round(Backend.rules.spike_min_secs)
@@ -103,30 +125,18 @@ KCM.SimpleKCM {
         }
 
         Item { Kirigami.FormData.isSection: true }
-        Kirigami.InlineMessage {
-            Kirigami.FormData.label: "Sleep safety"
-            Layout.fillWidth: true
-            visible: true
-            type: Backend.rules.inhibit_sleep ? Kirigami.MessageType.Warning : Kirigami.MessageType.Information
-            text: Backend.rules.inhibit_sleep
-                ? "Sleep blocking is ON: your computer will not sleep automatically while a monitoring session runs."
-                : "Strictly sleep-safe (recommended): Culprit never blocks sleep. Time spent asleep is excluded and a new part starts after wake."
-        }
         C.CheckBox {
-            text: "Unlock advanced sleep-blocking option"
-            checked: page.unlockSleepRisk
-            onToggled: {
-                page.unlockSleepRisk = checked
-                if (!checked && Backend.rules.inhibit_sleep) {
-                    Backend.setRuleOption("inhibit_sleep", false)
-                }
-            }
-        }
-        C.CheckBox {
-            visible: page.unlockSleepRisk
-            text: "Block automatic sleep while monitoring (uses systemd-inhibit — not recommended on battery)"
+            Kirigami.FormData.label: "Sleep"
+            text: "Keep the computer awake while monitoring"
             checked: Backend.rules.inhibit_sleep
             onToggled: Backend.setRuleOption("inhibit_sleep", checked)
+        }
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            Layout.preferredWidth: Kirigami.Units.gridUnit * 24
+            visible: Backend.rules.inhibit_sleep
+            type: Kirigami.MessageType.Warning
+            text: "The computer won't go to sleep by itself during a session. On a laptop this can empty the battery."
         }
 
         Item { Kirigami.FormData.isSection: true }

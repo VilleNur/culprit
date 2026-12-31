@@ -697,6 +697,44 @@ pub struct Segment {
     pub battery: BatterySummary,
     pub apps: BTreeMap<String, AppMetrics>,
     pub spikes: Vec<SpikeEvent>,
+    /// What the latest Clear removed, for Undo. Gone when the session ends.
+    pub cleared: Option<ClearedSpikes>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClearedSpikes {
+    pub spikes: Vec<SpikeEvent>,
+    /// Spikes by app. May be more than in the list, which has a maximum length.
+    pub counts: BTreeMap<String, u32>,
+}
+
+impl ClearedSpikes {
+    fn to_json(&self) -> Value {
+        let counts = self
+            .counts
+            .iter()
+            .map(|(id, n)| (id.clone(), Value::Num(f64::from(*n))))
+            .collect();
+        obj([
+            (
+                "spikes",
+                Value::Arr(self.spikes.iter().map(SpikeEvent::to_json).collect()),
+            ),
+            ("counts", Value::Obj(counts)),
+        ])
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let spikes = v.get("spikes")?.as_arr()?;
+        let counts = v.get("counts")?.as_obj()?;
+        Some(Self {
+            spikes: spikes.iter().filter_map(SpikeEvent::from_json).collect(),
+            counts: counts
+                .iter()
+                .filter_map(|(id, n)| Some((id.clone(), n.as_u64()? as u32)))
+                .collect(),
+        })
+    }
 }
 
 impl Segment {
@@ -710,6 +748,7 @@ impl Segment {
             battery: BatterySummary::default(),
             apps: BTreeMap::new(),
             spikes: Vec::new(),
+            cleared: None,
         }
     }
 
@@ -731,6 +770,12 @@ impl Segment {
             (
                 "spikes",
                 Value::Arr(self.spikes.iter().map(SpikeEvent::to_json).collect()),
+            ),
+            (
+                "cleared",
+                self.cleared
+                    .as_ref()
+                    .map_or(Value::Null, ClearedSpikes::to_json),
             ),
         ])
     }
@@ -765,6 +810,7 @@ impl Segment {
                 .unwrap_or_default(),
             apps,
             spikes,
+            cleared: v.get("cleared").and_then(ClearedSpikes::from_json),
         })
     }
 }
@@ -812,10 +858,42 @@ impl Session {
 
     pub fn clear_spikes(&mut self) {
         for seg in &mut self.segments {
-            seg.spikes.clear();
-            for app in seg.apps.values_mut() {
+            let mut counts = BTreeMap::new();
+            for app in seg.apps.values_mut().filter(|a| a.spike_count > 0) {
+                counts.insert(app.id.clone(), app.spike_count);
                 app.spike_count = 0;
             }
+            seg.cleared = Some(ClearedSpikes {
+                spikes: std::mem::take(&mut seg.spikes),
+                counts,
+            });
+        }
+    }
+
+    /// Undo the latest `clear_spikes`. Spikes caught after it stay too.
+    /// Returns how many came back to the start of the last part's list.
+    pub fn restore_spikes(&mut self) -> usize {
+        let mut in_last = 0;
+        for seg in &mut self.segments {
+            in_last = 0;
+            let Some(old) = seg.cleared.take() else {
+                continue;
+            };
+            in_last = old.spikes.len();
+            seg.spikes.splice(0..0, old.spikes);
+            for (id, n) in old.counts {
+                if let Some(app) = seg.apps.get_mut(&id) {
+                    app.spike_count += n;
+                }
+            }
+        }
+        in_last
+    }
+
+    /// Give up the possibility to undo the latest `clear_spikes`.
+    pub fn forget_cleared(&mut self) {
+        for seg in &mut self.segments {
+            seg.cleared = None;
         }
     }
 
@@ -1123,11 +1201,49 @@ impl Default for Rules {
             anomaly_cpu_pct: 4.5,
             anomaly_gpu_pct: 12.0,
             notify_spikes: false,
-        }
+        } // the limits of the sensitivity "normal"
     }
 }
 
+/// Spike limits of each sensitivity: heavy CPU, heavy GPU, sudden CPU, sudden GPU, seconds.
+const SENSITIVITY: [(&str, [f64; 5]); 3] = [
+    ("low", [50.0, 60.0, 10.0, 25.0, 5.0]),
+    ("normal", [30.0, 40.0, 4.5, 12.0, 2.0]),
+    ("high", [15.0, 20.0, 2.5, 6.0, 1.0]),
+];
+
 impl Rules {
+    fn spike_limits(&self) -> [f64; 5] {
+        [
+            self.cpu_spike_pct,
+            self.gpu_spike_pct,
+            self.anomaly_cpu_pct,
+            self.anomaly_gpu_pct,
+            self.spike_min_secs,
+        ]
+    }
+
+    /// "low", "normal" or "high", or "custom" when the limits match none of them.
+    pub fn sensitivity(&self) -> &'static str {
+        SENSITIVITY
+            .iter()
+            .find(|(_, limits)| *limits == self.spike_limits())
+            .map_or("custom", |(name, _)| name)
+    }
+
+    /// False if there is no such sensitivity.
+    pub fn set_sensitivity(&mut self, name: &str) -> bool {
+        let Some((_, l)) = SENSITIVITY.iter().find(|(n, _)| *n == name) else {
+            return false;
+        };
+        self.cpu_spike_pct = l[0];
+        self.gpu_spike_pct = l[1];
+        self.anomaly_cpu_pct = l[2];
+        self.anomaly_gpu_pct = l[3];
+        self.spike_min_secs = l[4];
+        true
+    }
+
     /// Merge session-scoped Focus/Ignore rules on top of persistent rules for an active session.
     pub fn with_session(&self, session: &Session) -> Rules {
         let mut eff = self.clone();
@@ -1176,6 +1292,7 @@ impl Rules {
                 Value::Num(self.forget_inactive_days as f64),
             ),
             ("track_trends", Value::Bool(self.track_trends)),
+            ("sensitivity", Value::Str(self.sensitivity().into())),
             ("cpu_spike_pct", Value::Num(self.cpu_spike_pct)),
             ("gpu_spike_pct", Value::Num(self.gpu_spike_pct)),
             ("spike_min_secs", Value::Num(self.spike_min_secs)),

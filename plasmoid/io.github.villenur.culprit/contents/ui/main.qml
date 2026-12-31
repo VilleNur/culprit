@@ -18,14 +18,15 @@ PlasmoidItem {
     property bool editingLabel: false
     property string expandedAppId: ""
     property string expandedSpikeAppId: ""
-    property int spikeViewMode: cfg.spikeViewMode
+    readonly property int spikeViewMode: cfg.lastSpikeView
     property bool showAllSpikes: false
     property bool showMoreApps: false
-    property int filterIdx: cfg.defaultFilter
-    property int sortIdx: cfg.defaultSort
+    readonly property int filterIdx: cfg.lastView
+    readonly property int sortIdx: cfg.lastSort
     property bool showIgnored: false
     // The latest Focus or Ignore click, for the message with Undo: { rule, id, name, how, before }
     property var lastRule: null
+    property bool spikesCleared: false
     property bool spikeAttentionActive: false
     property int lastSeenSpikeCount: 0
 
@@ -48,6 +49,7 @@ PlasmoidItem {
             ? Logic.nextRule(st.focused, st.focusedAlways, ctrl)
             : Logic.nextRule(st.ignored, st.ignoredAlways, ctrl)
         Backend.runRules(Logic.ruleCommands(rule, how), id)
+        spikesCleared = false
         if (rule === "ignore" && how !== "off") {
             if (expandedAppId === id) expandedAppId = ""
             if (expandedSpikeAppId === id) expandedSpikeAppId = ""
@@ -67,7 +69,20 @@ PlasmoidItem {
         ruleTimer.restart()
     }
 
+    function clearSpikes() {
+        expandedSpikeAppId = ""
+        lastRule = null
+        Backend.clearSpikes()
+        spikesCleared = true
+        ruleTimer.restart()
+    }
+
     function undoLastRule() {
+        if (spikesCleared) {
+            spikesCleared = false
+            Backend.restoreSpikes()
+            return
+        }
         const r = lastRule
         lastRule = null
         Backend.runRules(Logic.undoCommands(r), r.id)
@@ -245,7 +260,7 @@ PlasmoidItem {
         }
     }
     Timer { id: copyTimer; interval: 2200; onTriggered: copyToast.visible = false }
-    Timer { id: ruleTimer; interval: 8000; onTriggered: root.lastRule = null }
+    Timer { id: ruleTimer; interval: 8000; onTriggered: { root.lastRule = null; root.spikesCleared = false } }
     Timer { id: attentionTimer; interval: 6000; onTriggered: root.spikeAttentionActive = false }
 
     compactRepresentation: MouseArea {
@@ -390,8 +405,8 @@ PlasmoidItem {
 
                 K.InlineMessage {
                     Layout.fillWidth: true
-                    visible: !!root.lastRule
-                    text: Logic.ruleMessage(root.lastRule)
+                    visible: !!root.lastRule || root.spikesCleared
+                    text: root.spikesCleared ? "Spikes cleared." : Logic.ruleMessage(root.lastRule)
                     actions: [
                         K.Action {
                             visible: root.lastRule?.how === "session"
@@ -615,7 +630,7 @@ PlasmoidItem {
                             }
                             C.ToolButton {
                                 text: root.spikeViewMode === 0 ? "Timeline" : "By app"
-                                onClicked: root.spikeViewMode = (root.spikeViewMode === 0 ? 1 : 0)
+                                onClicked: root.cfg.lastSpikeView = (root.spikeViewMode === 0 ? 1 : 0)
                                 QQC2.ToolTip.text: root.spikeViewMode === 0
                                     ? "Switch to chronological spike timeline"
                                     : "Group spikes by app (worst culprits first)"
@@ -624,10 +639,7 @@ PlasmoidItem {
                             C.ToolButton {
                                 visible: !Backend.viewingHistory
                                 text: "Clear"
-                                onClicked: {
-                                    root.expandedSpikeAppId = ""
-                                    Backend.clearSpikes()
-                                }
+                                onClicked: root.clearSpikes()
                             }
                         }
 
@@ -827,14 +839,14 @@ PlasmoidItem {
                             C.ComboBox {
                                 model: ["Grouped", "Individual", "Pinned", "Focused", "OpenDeck", "System"]
                                 currentIndex: root.filterIdx
-                                onActivated: { root.filterIdx = currentIndex; root.showMoreApps = false }
+                                onActivated: { root.cfg.lastView = currentIndex; root.showMoreApps = false }
                                 Layout.preferredWidth: K.Units.gridUnit * 6
                             }
 
                             C.ComboBox {
-                                model: ["Smart", "CPU time", "CPU %", "GPU %", "RAM", "Switches", "Spikes"]
+                                model: ["Smart", "CPU time", "CPU %", "GPU %", "RAM", "Wake-ups", "Spikes"]
                                 currentIndex: root.sortIdx
-                                onActivated: root.sortIdx = currentIndex
+                                onActivated: root.cfg.lastSort = currentIndex
                                 Layout.preferredWidth: K.Units.gridUnit * 6
                             }
                         }
@@ -845,9 +857,9 @@ PlasmoidItem {
                             opacity: 0.72
                             font: K.Theme.smallFont
                             wrapMode: Text.WordWrap
-                            text: Backend.isRecording
+                            text: Backend.isRecording && Backend.apps.length === 0
                                 ? "Collecting first samples…"
-                                : "No apps match this filter."
+                                : "No apps in this view."
                         }
 
                         Repeater {
@@ -857,7 +869,6 @@ PlasmoidItem {
                                 readonly property var entry: root.appsById[itemId] || ({ id: itemId, name: itemId, kind: "app" })
                                 app: entry
                                 hasBattery: Backend.hasBattery && root.cfg.showBatteryRow
-                                rowActionStyle: root.cfg.rowActionStyle
                                 expanded: root.expandedAppId === itemId
                                 normalMs: Backend.rules?.normal_ms || 2000
                                 focusMs: Backend.rules?.focus_ms || 500

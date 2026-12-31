@@ -39,11 +39,6 @@ KCM.SimpleKCM {
                 text: page.searchQuery
                 onTextChanged: page.searchQuery = text
             }
-            C.Button {
-                text: "Refresh"
-                icon.name: "view-refresh"
-                onClicked: Backend.refresh()
-            }
         }
 
         RowLayout {
@@ -69,15 +64,6 @@ KCM.SimpleKCM {
                     return 2
                 }
                 onActivated: Backend.setRuleOption("forget_inactive_days", currentValue)
-            }
-            Item { Layout.fillWidth: true }
-            C.Button {
-                text: "Clean up now"
-                icon.name: "edit-clear-history"
-                enabled: (Backend.rules?.forget_inactive_days ?? 30) > 0
-                onClicked: Backend.pruneRules()
-                C.ToolTip.text: "Remove apps not seen within the chosen time (keeps Pinned, Focused, and Ignored apps)"
-                C.ToolTip.visible: hovered
             }
         }
 

@@ -14,6 +14,8 @@ ColumnLayout {
     property string editingLabelId: ""
     property string confirmDeleteId: ""
     property bool showAllHistory: false
+    property bool showAllTrends: false
+    readonly property var trendLines: Logic.trendLines(Backend.trends)
     signal openSession(string sessionId)
 
     function sessionTitle(meta) {
@@ -57,12 +59,6 @@ ColumnLayout {
             text: "Saved sessions (" + Backend.history.length + ")"
             font.weight: Font.DemiBold
             Layout.fillWidth: true
-        }
-        C.ToolButton {
-            icon.name: "view-refresh-symbolic"
-            onClicked: { Backend.loadHistory(); Backend.loadTrends() }
-            QQC2.ToolTip.text: "Refresh history"
-            QQC2.ToolTip.visible: hovered
         }
     }
 
@@ -204,7 +200,7 @@ ColumnLayout {
 
                             const anyWake = (m.base_wakeups_sec || 0) >= 5 || ts.some(t => (t.wakeups_sec || 0) >= 5)
                             if (anyWake) {
-                                parts.push("Switches " + Math.round(m.base_wakeups_sec) + " → " + ts.map(t => Math.round(t.wakeups_sec)).join(" → ") + "/s")
+                                parts.push("Wake-ups " + Math.round(m.base_wakeups_sec) + " → " + ts.map(t => Math.round(t.wakeups_sec)).join(" → ") + "/s")
                             }
 
                             const anySpikes = (m.base_spikes || 0) > 0 || ts.some(t => (t.spikes || 0) > 0)
@@ -379,30 +375,50 @@ ColumnLayout {
         onClicked: root.showAllHistory = !root.showAllHistory
     }
 
-    // Compact Pinned/Focused App Trends section
-    K.Separator { visible: Backend.trends.length > 0; Layout.fillWidth: true }
+    // One line per pinned or always focused app: earlier runs on average, then the latest run
+    K.Separator { visible: root.trendLines.length > 0; Layout.fillWidth: true }
     ColumnLayout {
-        visible: Backend.trends.length > 0
+        visible: root.trendLines.length > 0
         Layout.fillWidth: true
         spacing: K.Units.smallSpacing
-        C.Label { text: "Recent trends (pinned & focused apps)"; font.weight: Font.DemiBold }
+        C.Label { text: "Trends of pinned apps"; font.weight: Font.DemiBold }
+        C.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            font: K.Theme.smallFont
+            opacity: 0.72
+            text: "Processor time per hour and peak memory: earlier runs on average → latest run."
+        }
         Repeater {
-            model: Backend.trends.slice(-8).reverse()
+            model: root.showAllTrends ? root.trendLines : root.trendLines.slice(0, 10)
             delegate: RowLayout {
+                id: trow
                 required property var modelData
                 Layout.fillWidth: true
                 C.Label {
-                    text: modelData.app_name + (modelData.session_label ? (" (" + modelData.session_label + ")") : "")
+                    text: trow.modelData.name
+                    textFormat: Text.PlainText
                     font: K.Theme.smallFont
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
                 C.Label {
-                    text: modelData.cpu_secs_per_hour.toFixed(1) + " s/hour · " + Logic.fmtBytes(modelData.ram_peak_bytes) + " · " + modelData.wakeups_per_sec.toFixed(1) + " ctx/s"
+                    text: trow.modelData.text
                     font: K.Theme.smallFont
-                    opacity: 0.78
+                    color: trow.modelData.change > 0 ? K.Theme.negativeTextColor
+                        : (trow.modelData.change < 0 ? K.Theme.positiveTextColor : K.Theme.textColor)
                 }
+                HoverHandler { id: trendHover }
+                QQC2.ToolTip.text: trow.modelData.details
+                QQC2.ToolTip.visible: trendHover.hovered
+                QQC2.ToolTip.delay: K.Units.toolTipDelay
             }
+        }
+        C.ToolButton {
+            visible: root.trendLines.length > 10
+            Layout.alignment: Qt.AlignHCenter
+            text: root.showAllTrends ? "Show fewer apps" : ("Show all " + root.trendLines.length + " apps")
+            onClicked: root.showAllTrends = !root.showAllTrends
         }
     }
 }

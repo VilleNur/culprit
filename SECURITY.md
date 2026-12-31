@@ -11,5 +11,5 @@ This is a one-person hobby project, so there is no promised time for an answer. 
 
 - **Network:** it has no network access and sends nothing anywhere.
 - **Rights:** it runs as your own user and never asks for a password. `install.sh` doesn't need root either. Everything is read from standard user-readable `/proc` and `/sys` files, desktop `.desktop` entries, and your OpenDeck plugin `manifest.json` files.
-- **Sleep safety:** by default Culprit never blocks sleep or screen lock. An explicitly unlocked, opt-in setting runs `systemd-inhibit` (tied to the collector's lifetime via `PR_SET_PDEATHSIG`) only if you intentionally enable it.
+- **Sleep safety:** by default Culprit never blocks sleep or screen lock. A setting that is off by default runs `systemd-inhibit` (tied to the collector's lifetime via `PR_SET_PDEATHSIG`) only if you intentionally enable it.
 - **What it saves,** and how to remove it, is under [Privacy](README.md#privacy) and [Uninstall](README.md#uninstall) in the README.

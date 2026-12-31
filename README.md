@@ -21,11 +21,11 @@
 - **Smart process grouping & rolled-up System row.** Groups multi-process apps and helpers via systemd cgroups (`/proc/<pid>/cgroup`) and Proton/Wine `.exe` names, showing `Grouped processes` when you click an app. OS/desktop plumbing services roll up into one **System** row that highlights in red when a service inside it spikes or runs hot — click it to inspect individual system services sorted worst-first.
 - **OpenDeck plugins broken out individually.** Reads `manifest.json` from `~/.config/opendeck/plugins/*.sdPlugin/` and tracks each plugin (plus child processes spawned under OpenDeck) with its real name and icon — separately from OpenDeck itself.
 - **One-row timer.** *Off*, *On* or *Set time*: type a clock time (`15:30`) or a length (`30m`, `2h`).
-- **Focus mode for optimization.** Focusing on 1–3 apps checks them faster (default `0.5 s` instead of `2 s`) and records deeper details: busiest threads, all-thread context switches/s, disk read/write, open file counts, and GPU engine splits (3D / video).
-- **Grouped worst-first spike catcher.** Groups spikes per app/plugin with the worst culprits first (click any culprit to inspect its individual timestamped spikes), or flip to chronological timeline view. Reports live spikes as soon as the minimum duration is reached and updates peak/duration while they last. Catches both heavy bursts and sudden jumps from quiet apps.
+- **Focus mode for optimization.** Focusing on 1–3 apps checks them faster (default `0.5 s` instead of `2 s`) and records deeper details: busiest threads, wake-ups of all threads, disk read/write, open file counts, and GPU engine splits (3D / video).
+- **Grouped worst-first spike catcher.** Groups spikes per app/plugin with the worst culprits first (click any culprit to inspect its individual timestamped spikes), or flip to chronological timeline view. *Clear* can be undone. One setting, *Spike sensitivity*, decides what counts: Low, Normal, High or your own limits. Reports live spikes as soon as the minimum duration is reached and updates peak/duration while they last. Catches both heavy bursts and sudden jumps from quiet apps.
 - **Desktop + Laptop aware.** Reads per-app GPU & memory from Linux DRM `fdinfo` on AMD (`amdgpu`), Intel `xe` (`drm-cycles-*` + shared GPU memory), and Intel `i915` without `sudo`. On laptops, records active battery drain (with sleep loss shown separately), average watts, and estimated per-app battery share based strictly on time spent on battery.
-- **History, Baseline comparison & trends.** Auto-saves sessions of 30 seconds or longer (or any session starred with *Keep*), with configurable retention (default 1 week), labels, **Baseline** comparison against one or more runs, and compact trends for pinned and focused apps.
-- **Quiet hover & inline controls.** Hovering over the panel icon shows nothing by default (configurable). Inline **Pin**, **Focus**, and **Ignore** buttons sit on every row (or switch to a compact *Actions* menu). **Focus** and **Ignore** last for the current session; Ctrl+click keeps them for good. **Pin** always stays.
+- **History, Baseline comparison & trends.** Auto-saves sessions of 30 seconds or longer (or any session starred with *Keep*), with configurable retention (default 1 week), labels, **Baseline** comparison against one or more runs, and trends for pinned and always focused apps, one line each: earlier runs on average → latest run.
+- **Quiet hover & inline controls.** Hovering over the panel icon shows nothing by default (configurable). Inline **Pin**, **Focus**, and **Ignore** buttons sit on every row. The pop-up remembers the view, sorting and spike list you used last. **Focus** and **Ignore** last for the current session; Ctrl+click keeps them for good. **Pin** always stays.
 
 ## What to expect & known limits
 
@@ -36,7 +36,7 @@
 - **CPU % scale:** CPU percentages are of **all CPU cores combined** (`100%` = every core at 100%). On a 16-thread CPU, one pegged thread is ~6.2%, which is why the default sudden-jump threshold for quiet apps is `4.5%`.
 - **KWin and root processes:** Culprit runs unprivileged as your own user. KWin's own GPU usage and root-owned system services' DRM `fdinfo` / disk I/O counters cannot be read without root, so those fields stay at 0 for them.
 - **GPU engine labels & integrated GPUs:** On AMD RX 7000 GPUs, hardware video decode is reported on the same engine counter as encode, so Culprit labels combined hardware video time as **video**. Integrated GPUs have no dedicated VRAM, so Culprit displays **Shared GPU mem** (GTT) instead.
-- **Context switches:** On normal ticks, context switches (`ctx/s`) are read from each process's main thread (`/proc/<pid>/status`) to stay fast; focused apps sum all threads (`/proc/<pid>/task/*/status`).
+- **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). Normally they are read from each process's main thread (`/proc/<pid>/status`) to stay fast; so an app that works in other threads can look calmer than it is. Focused apps sum all threads (`/proc/<pid>/task/*/status`).
 - **Short runs & reboots:** Runs shorter than **30 seconds** aren't auto-saved unless starred with *Keep*. Persistent runs survive Plasma restarts and sleep, but do not resume automatically across a full reboot.
 - **English only.** This is a hobby project, not affiliated with KDE or OpenDeck.
 
@@ -82,7 +82,7 @@ Add `--purge` to also delete `~/.local/state/culprit` (rules, saved sessions, an
 culprit status [--session ID] [--segment PARTS] [--ui-open] [--json]
 culprit start [--for MIN] [--until UNIX_TS] [--persistent|--widget-only] [--inhibit-sleep] [--label TEXT]
 culprit extend MIN
-culprit stop | reset | clear-spikes
+culprit stop | reset | clear-spikes | restore-spikes
 culprit rules get | pin ID | unpin ID | focus ID | unfocus ID | ignore ID | unignore ID | forget ID | prune
 culprit rules session-focus ID | session-unfocus ID | session-ignore ID | session-unignore ID [--session ID]
 culprit rules set KEY VALUE
@@ -95,6 +95,8 @@ culprit plugins [--json]
 
 - `PARTS` are the parts of a session, **counted from 0**: one (`2`), several (`0,2`) or a range (`0-3`).
 - The `session-` rules last for the current session, or change a saved one with `--session`.
+- `restore-spikes` undoes the latest `clear-spikes` of the running session.
+- `rules set sensitivity low|normal|high` sets all five spike limits at once.
 - `rules prune` removes the apps not seen for `forget_inactive_days` days (default 30, `0` = never). It also happens by itself when a session ends. Apps with a Pin, Focus or Ignore rule always stay. Change the time with `culprit rules set forget_inactive_days 90`.
 
 ## Privacy

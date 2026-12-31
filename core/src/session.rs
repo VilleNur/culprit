@@ -232,6 +232,13 @@ impl SessionEngine {
         self.session.clear_spikes();
     }
 
+    pub fn restore_spikes(&mut self) {
+        let added = self.session.restore_spikes();
+        for p in self.pending_spikes.values_mut() {
+            p.recorded_idx = p.recorded_idx.map(|i| i + added);
+        }
+    }
+
     fn reset_baselines(&mut self) {
         self.has_baseline = false;
         self.prev_procs.clear();
@@ -953,7 +960,7 @@ pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
 }
 
 /// Compare a baseline session against one or more target sessions.
-/// Returns per-session metadata and rich per-app series (CPU %, CPU/hr, GPU %, peak RAM, ctx/s, spikes).
+/// Returns per-session metadata and rich per-app series (CPU %, CPU/hr, GPU %, peak RAM, wake-ups/s, spikes).
 pub fn compare_sessions_multi(base: &Session, targets: &[&Session]) -> Value {
     let base_secs = base.active_secs().max(1.0);
     let base_apps = base.merged_apps();
@@ -1307,7 +1314,7 @@ pub fn format_report_with_redactions(
             .map(|p| format!(" · ~{p:.0}% battery"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} ctx/s{bat_s}\n",
+            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} wake-ups/s{bat_s}\n",
             scrub(&a.name),
             a.cpu_avg_pct(active),
             fmt_duration(a.cpu_secs),

@@ -131,7 +131,7 @@ TestCase {
         compare(filtered.length, 1)
         compare(filtered[0].app_id, "app:brave")
 
-        // iGPU with 0 VRAM shows shared GPU memory (GTT), and subline says ctx/s
+        // iGPU with 0 VRAM shows shared GPU memory (GTT), and subline says wake-ups/s
         const igpuApp = {
             id: "app:browser", name: "Browser", kind: "app",
             cpu_avg_pct: 1.5, cpu_secs: 45, ram_avg_bytes: 500e6, ram_delta_bytes: 0,
@@ -139,7 +139,7 @@ TestCase {
             wakeups_per_sec: 42.5, spike_count: 0
         }
         verify(Logic.appSummaryLine(igpuApp, false).indexOf("256 MB shared GPU") >= 0)
-        verify(Logic.appSubLine(igpuApp).indexOf("42.5 ctx/s") >= 0)
+        verify(Logic.appSubLine(igpuApp).indexOf("42.5 wake-ups/s") >= 0)
         verify(Logic.appSubLine(igpuApp).indexOf("wake/s") < 0)
     }
 
@@ -257,5 +257,22 @@ TestCase {
         verify(Logic.focusTip({ focused: true, focusedAlways: true }, 500, 2000).indexOf("Apps & Rules") > 0)
         compare(Logic.ruleMessage({ rule: "ignore", how: "session", name: "Rustc" }), "Rustc is hidden for this session.")
         compare(Logic.ruleMessage(null), "")
+    }
+
+    function test_trends_are_one_line_per_app() {
+        const run = (id, ts, cpu, ram) => ({ app_id: "app:" + id, app_name: id, ts: ts, session_label: "", cpu_secs_per_hour: cpu, ram_peak_bytes: ram * 1024 * 1024, wakeups_per_sec: 3 })
+        const lines = Logic.trendLines([
+            run("mail", 300, 5, 100), run("web", 300, 20, 500), run("web", 100, 50, 700), run("web", 200, 30, 700), run("mail", 100, 4.5, 100)
+        ])
+        compare(lines.map(l => l.name).join(), "web,mail")
+        compare(lines[0].text, "40 → 20 s/hour · 700 MB → 500 MB · 3 runs")
+        compare(lines[0].change, -1)
+        compare(lines[0].details.split("\n").length, 3)
+        // A small difference isn't coloured, and equal numbers are shown once.
+        compare(lines[1].text, "4.5 → 5.0 s/hour · 100 MB · 2 runs")
+        compare(lines[1].change, 0)
+        const one = Logic.trendLines([run("web", 1, 12.3, 500)])[0]
+        compare(one.text, "12 s/hour · 500 MB · 1 run")
+        compare(Logic.trendLines(null).length, 0)
     }
 }
