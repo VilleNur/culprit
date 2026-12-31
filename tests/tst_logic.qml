@@ -275,4 +275,54 @@ TestCase {
         compare(one.text, "12 s/hour · 500 MB · 1 run")
         compare(Logic.trendLines(null).length, 0)
     }
+
+    readonly property var suspect: ({
+        id: "app:web", name: "Web", kind: "app", cpu_avg_pct: 6.3, cores_full: 1, core_full_secs: 180,
+        core_full_longest_secs: 90, ram_growth_bytes: 0, always_active: true, wakeups_per_sec: 420, spike_count: 0
+    })
+
+    function test_answer_names_the_worst_app_or_says_nothing_is_unusual() {
+        const quiet = { id: "app:mail", name: "Mail", kind: "app", cpu_avg_pct: 0.4, spike_count: 1 }
+        const sys = Object.assign({}, suspect, { id: "app:kwin", name: "KWin", kind: "system", core_full_secs: 600 })
+        const say = (apps, rules, battery) => Logic.answer(apps, rules || {}, {}, !!battery, 600, true).text
+        compare(say([quiet]), "Nothing unusual so far.")
+        compare(Logic.answer([quiet], {}, {}, false, 600, false).text, "Nothing unusual.")
+        compare(Logic.answer([suspect], {}, {}, false, 10, true).text, "", "too early")
+        compare(Logic.answer([suspect], {}, null, false, 600, false).text, "", "no session")
+        compare(say([quiet, suspect]), "Web stands out: 1 core full for 3 min.")
+        compare(say([suspect, sys]), "KWin stands out: 1 core full for 10 min.")
+        // Ignored apps don't answer.
+        compare(say([suspect, sys], { ignored: ["group:system"] }), "Web stands out: 1 core full for 3 min.")
+        compare(say([suspect], { ignored: ["app:web"] }), "Nothing unusual so far.")
+        // At most two reasons, the worst first.
+        const leaky = Object.assign({}, suspect, { ram_growth_bytes: 3 * 1073741824, ram_growth_secs: 1200, spike_count: 9 })
+        compare(say([leaky]), "Web stands out: memory grew by 3.0 GB in 20 min and 1 core full for 3 min.")
+        // Never resting is a reason only on battery, and only with a real share of it.
+        const restless = { id: "app:chat", name: "Chat", kind: "app", always_active: true, battery_impact_pct: 31 }
+        compare(say([restless]), "Nothing unusual so far.")
+        compare(say([restless], {}, true), "Chat stands out: hardly ever rests (about 31% of the battery use).")
+    }
+
+    function test_marks_cores_and_shortages() {
+        compare(Logic.marksText(suspect), "1 core full · Always active")
+        compare(Logic.marksText({ cores_full: 3, core_full_secs: 20, ram_growth_bytes: 2e8 }), "3 cores full · Memory growing")
+        compare(Logic.marks({ id: "app:x" }).length, 0)
+
+        compare(Logic.fmtCores(3.4, 16), "about 0.5 of a core")
+        compare(Logic.fmtCores(25, 16), "about 4.0 cores")
+        compare(Logic.fmtCores(0.1, 16), "under 0.1 cores")
+        compare(Logic.fmtCores(5, 0), "", "sessions of the first versions")
+
+        compare(Logic.shortageText({ kind: "memory", secs: 12, now: true, app_name: "Web" }), "Memory is nearly full: Web uses the most.")
+        compare(Logic.shortageText({ kind: "disk", secs: 180, now: false, app_name: null }), "Programs waited for the disk for 3 min.")
+        compare(Logic.shortageText({ kind: "graphics_memory", secs: 60, now: false, app_name: "Game" }), "Graphics memory was nearly full for " + Logic.fmtDuration(60) + ": Game used the most.")
+    }
+
+    function test_battery_sorting() {
+        const app = (id, impact, energy) => ({ id: id, name: id, kind: "app", battery_impact_pct: impact, energy_weight: energy })
+        const order = apps => Logic.filterAndSortApps(apps, {}, 1, Logic.SORT_BATTERY, false).map(a => a.id).join()
+        compare(order([app("a", 5, 90), app("b", 40, 1), app("c", undefined, 50)]), "b,a,c")
+        // Plugged in all the time: estimated from all use.
+        compare(order([app("a", undefined, 9), app("b", undefined, 1), app("c", undefined, 50)]), "c,a,b")
+    }
 }

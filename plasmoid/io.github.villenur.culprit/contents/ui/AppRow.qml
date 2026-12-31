@@ -15,6 +15,7 @@ ColumnLayout {
     property int normalMs: 2000
     property int focusMs: 500
     property bool recording: true
+    property int cpuThreads: 0
 
     signal toggleExpanded(string appId)
     signal pinToggled(string appId, bool pin)
@@ -159,6 +160,38 @@ ColumnLayout {
                         }
                     }
 
+                    Flow {
+                        readonly property var marks: Logic.marks(root.app)
+                        visible: marks.length > 0 && !root.app._ignored
+                        Layout.fillWidth: true
+                        Layout.topMargin: 1
+                        Layout.bottomMargin: 2
+                        spacing: K.Units.smallSpacing
+                        Repeater {
+                            model: parent.marks
+                            delegate: Rectangle {
+                                id: mark
+                                required property var modelData
+                                readonly property color tone: modelData.bad ? K.Theme.neutralTextColor : K.Theme.textColor
+                                radius: 3
+                                color: Qt.alpha(tone, 0.16)
+                                implicitWidth: markLbl.implicitWidth + 8
+                                implicitHeight: markLbl.implicitHeight + 2
+                                C.Label {
+                                    id: markLbl
+                                    anchors.centerIn: parent
+                                    text: mark.modelData.text
+                                    font.pixelSize: Math.max(9, K.Theme.smallFont.pixelSize - 1)
+                                    color: mark.tone
+                                }
+                                HoverHandler { id: markHover }
+                                QQC2.ToolTip.text: modelData.tip
+                                QQC2.ToolTip.visible: markHover.hovered
+                                QQC2.ToolTip.delay: K.Units.toolTipDelay
+                            }
+                        }
+                    }
+
                     C.Label {
                         Layout.fillWidth: true
                         text: Logic.appSummaryLine(root.app, root.hasBattery)
@@ -255,16 +288,18 @@ ColumnLayout {
                         : ((root.app.gtt_peak_bytes || 0) > 0
                             ? (" · Shared GPU mem " + Logic.fmtBytes(root.app.gtt_peak_bytes))
                             : "")
-                    return "CPU: avg " + (root.app.cpu_avg_pct || 0).toFixed(2) + "% (of all cores) · peak "
+                    const cores = Logic.fmtCores(root.app.cpu_avg_pct, root.cpuThreads)
+                    return "CPU: avg " + (root.app.cpu_avg_pct || 0).toFixed(2) + "%" + (cores ? " (" + cores + ")" : "") + " · peak "
                         + (root.app.cpu_peak_pct || 0).toFixed(1) + "% · total "
                         + Logic.fmtDuration(root.app.cpu_secs || 0)
+                        + (root.app.cores_full > 0 ? ("\n" + Logic.coresFull(root.app) + " for " + Logic.fmtDuration(root.app.core_full_secs) + " (longest " + Logic.fmtDuration(root.app.core_full_longest_secs) + ")") : "")
                         + "\nRAM: avg " + Logic.fmtBytes(root.app.ram_avg_bytes)
                         + " · peak " + Logic.fmtBytes(root.app.ram_peak_bytes)
                         + (Logic.fmtDeltaBytes(root.app.ram_delta_bytes) ? (" · change " + Logic.fmtDeltaBytes(root.app.ram_delta_bytes)) : "")
+                        + (root.app.ram_growth_bytes > 0 ? (" · growing: +" + Logic.fmtBytes(root.app.ram_growth_bytes) + " in " + Logic.fmtDuration(root.app.ram_growth_secs)) : "")
                         + "\nGPU: avg " + (root.app.gpu_avg_pct || 0).toFixed(2) + "% · peak "
                         + (root.app.gpu_peak_pct || 0).toFixed(1) + "%" + gpuMem
-                        + "\nWake-ups: " + (root.app.wakeups_per_sec || 0).toFixed(1) + "/s"
-                        + (root.app._focused ? " (all threads)" : " (main thread)")
+                        + "\nWake-ups: " + (root.app.wakeups_per_sec || 0).toFixed(root.app.wakeups_per_sec >= 100 ? 0 : 1) + "/s"
                         + " · Disk read / write: "
                         + Logic.fmtBytes(root.app.io_read_bytes) + " / " + Logic.fmtBytes(root.app.io_write_bytes)
                         + " · Processes: " + (root.app.proc_last || 0) + " (peak " + (root.app.proc_peak || 0) + ")"
@@ -306,7 +341,8 @@ ColumnLayout {
                             }
                             C.Label {
                                 Layout.fillWidth: true
-                                text: Logic.appSummaryLine(smem.member, root.hasBattery)
+                                text: (Logic.marksText(smem.member) ? Logic.marksText(smem.member) + " · " : "")
+                                    + Logic.appSummaryLine(smem.member, root.hasBattery)
                                     + ((smem.member.spike_count || 0) > 0 ? (" · " + smem.member.spike_count + (smem.member.spike_count === 1 ? " spike" : " spikes")) : "")
                                 textFormat: Text.PlainText
                                 font.pixelSize: Math.max(9, K.Theme.smallFont.pixelSize - 1)

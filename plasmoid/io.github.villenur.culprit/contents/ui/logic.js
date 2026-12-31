@@ -117,6 +117,8 @@ function isSystemMisbehaving(a) {
     if ((a.cpu_avg_pct || 0) >= 5.0) return true;
     if ((a.gpu_avg_pct || 0) >= 10.0) return true;
     if ((a.ram_delta_bytes || 0) >= 200 * 1024 * 1024) return true;
+    if ((a.ram_growth_bytes || 0) > 0) return true;
+    if ((a.cores_full || 0) > 0 && (a.core_full_secs || 0) >= 30) return true;
     return false;
 }
 
@@ -150,6 +152,7 @@ function buildSystemGroup(members, isPinned, isIgnored) {
         proc_peak: 0,
         spike_count: 0,
         battery_impact_pct: 0,
+        energy_weight: 0,
         child_names: [],
         _pinned: isPinned,
         _focused: false,
@@ -179,6 +182,7 @@ function buildSystemGroup(members, isPinned, isIgnored) {
         g.proc_peak += (m.proc_peak || 0);
         g.spike_count += (m.spike_count || 0);
         g.battery_impact_pct += (m.battery_impact_pct || 0);
+        g.energy_weight += (m.energy_weight || 0);
         if (m._systemAlert) g._systemAlert = true;
     }
     g.cpu_avg_pct = Math.min(100, g.cpu_avg_pct);
@@ -315,6 +319,11 @@ function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored, session
         }
     }
 
+    // Shares of the battery exist only for time spent on it. Without any, estimate from all use.
+    if (sortIdx === SORT_BATTERY && !out.some(function(a) { return (a.battery_impact_pct || 0) > 0; })) {
+        sortIdx = SORT_ENERGY;
+    }
+
     out.sort(function(a, b) {
         // Focused first, then Pinned, then selected metric.
         if (a._focused !== b._focused) return a._focused ? -1 : 1;
@@ -326,6 +335,9 @@ function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored, session
     return out;
 }
 
+var SORT_BATTERY = 7;
+var SORT_ENERGY = 8; // not in the menu
+
 function smartScore(a) {
     var cpu = (a.cpu_avg_pct || 0) * 3.0;
     var gpu = (a.gpu_avg_pct || 0) * 2.5;
@@ -333,7 +345,7 @@ function smartScore(a) {
     var ram = ((a.ram_avg_bytes || a.ram_last_bytes || 0) / gib) * 4.0;
     var gpuMem = (a.vram_peak_bytes || 0) > 0 ? a.vram_peak_bytes : (a.gtt_peak_bytes || 0);
     var vram = (gpuMem / gib) * 3.0;
-    var wake = Math.min(25, (a.wakeups_per_sec || 0) * 0.04);
+    var wake = Math.min(15, (a.wakeups_per_sec || 0) * 0.01);
     var spikes = Math.min(30, (a.spike_count || 0) * 3.0);
     return cpu + gpu + ram + vram + wake + spikes;
 }
@@ -347,8 +359,100 @@ function metricOf(a, sortIdx) {
         case 4: return a.ram_peak_bytes || 0;
         case 5: return a.wakeups_per_sec || 0;
         case 6: return a.spike_count || 0;
+        case SORT_BATTERY: return a.battery_impact_pct || 0;
+        case SORT_ENERGY: return a.energy_weight || 0;
         default: return smartScore(a);
     }
+}
+
+function coresFull(a) {
+    return a.cores_full + (a.cores_full === 1 ? " core full" : " cores full");
+}
+
+// Short marks for what is unusual about an app: { text, tip, bad }.
+function marks(a) {
+    var out = [];
+    if ((a.cores_full || 0) > 0) {
+        out.push({ text: coresFull(a), bad: true,
+            tip: "Part of this app ran as fast as one processor core can, for " + fmtDuration(a.core_full_secs)
+                + " in total. It can feel slow even when the total use looks small." });
+    }
+    if ((a.ram_growth_bytes || 0) > 0) {
+        out.push({ text: "Memory growing", bad: true,
+            tip: "Its memory has grown by " + fmtBytes(a.ram_growth_bytes) + " in " + fmtDuration(a.ram_growth_secs)
+                + " without going down in between." });
+    }
+    if (a.always_active) {
+        out.push({ text: "Always active", bad: false,
+            tip: "It hardly ever lets the processor rest: " + Math.round(a.wakeups_per_sec || 0)
+                + " wake-ups a second. On a laptop this uses battery even when the numbers are small." });
+    }
+    return out;
+}
+
+function marksText(a) {
+    return marks(a).map(function(m) { return m.text; }).join(" · ");
+}
+
+// Share of the whole processor as cores. "" when the number of cores isn't known.
+function fmtCores(pct, threads) {
+    var n = (pct || 0) * (threads || 0) / 100;
+    if (!threads) return "";
+    if (n < 0.1) return "under 0.1 cores";
+    if (n < 0.95) return "about " + n.toFixed(1) + " of a core";
+    return "about " + n.toFixed(1) + " cores";
+}
+
+function shortageText(sh) {
+    var what = {
+        memory: ["Memory is nearly full", "Memory was nearly full"],
+        disk: ["Programs are waiting for the disk", "Programs waited for the disk"],
+        graphics_memory: ["Graphics memory is nearly full", "Graphics memory was nearly full"]
+    }[sh.kind];
+    if (!what) return "";
+    var text = sh.now ? what[0] : what[1] + " for " + fmtDuration(sh.secs);
+    return text + (sh.app_name ? ": " + sh.app_name + (sh.now ? " uses the most." : " used the most.") : ".");
+}
+
+// What makes an app stand out, the worst first: { score, text }.
+function reasonsToSuspect(a, onBattery) {
+    var out = [];
+    function add(score, text) { out.push({ score: score, text: text }); }
+    if ((a.cores_full || 0) > 0 && a.core_full_longest_secs >= 30) {
+        add(35 + Math.min(40, a.core_full_secs / 15), coresFull(a) + " for " + fmtDuration(a.core_full_secs));
+    }
+    if ((a.cpu_avg_pct || 0) >= 15) {
+        add(25 + a.cpu_avg_pct, Math.round(a.cpu_avg_pct) + "% of the processor on average");
+    }
+    if ((a.gpu_avg_pct || 0) >= 30) {
+        add(a.gpu_avg_pct, Math.round(a.gpu_avg_pct) + "% of the graphics card on average");
+    }
+    if ((a.ram_growth_bytes || 0) > 0) {
+        add(35 + Math.min(40, a.ram_growth_bytes / 1073741824 * 15),
+            "memory grew by " + fmtBytes(a.ram_growth_bytes) + " in " + fmtDuration(a.ram_growth_secs));
+    }
+    if ((a.spike_count || 0) >= 3) {
+        add(15 + Math.min(30, a.spike_count * 2), a.spike_count + " spikes");
+    }
+    if (onBattery && a.always_active && a.kind !== "system" && (a.battery_impact_pct || 0) >= 15) {
+        add(25 + a.battery_impact_pct, "hardly ever rests (about " + Math.round(a.battery_impact_pct) + "% of the battery use)");
+    }
+    out.sort(function(x, y) { return y.score - x.score; });
+    return out;
+}
+
+// The answer in one sentence. "" when there isn't one yet: { text, id, found }.
+function answer(apps, rules, session, hasBattery, activeSecs, recording) {
+    var best = null, hideSystem = ruleState("group:system", rules, session).ignored;
+    if (!session || (activeSecs || 0) < 20) return { text: "", id: "", found: false };
+    (apps || []).forEach(function(a) {
+        if (ruleState(a.id, rules, session).ignored || (hideSystem && a.kind === "system")) return;
+        var why = reasonsToSuspect(a, hasBattery);
+        if (why.length > 0 && (!best || why[0].score > best.why[0].score)) best = { app: a, why: why };
+    });
+    if (!best) return { text: recording ? "Nothing unusual so far." : "Nothing unusual.", id: "", found: false };
+    var texts = best.why.slice(0, 2).map(function(r) { return r.text; });
+    return { text: best.app.name + " stands out: " + texts.join(" and ") + ".", id: best.app.id, found: true };
 }
 
 function appSummaryLine(a, hasBattery) {
@@ -378,7 +482,7 @@ function appSubLine(a) {
     if ((a.cpu_peak_pct || 0) >= 1.0) parts.push("Peak " + Math.round(a.cpu_peak_pct) + "% CPU");
     if ((a.gpu_peak_pct || 0) >= 2.0) parts.push("Peak " + Math.round(a.gpu_peak_pct) + "% GPU");
     if ((a.wakeups_per_sec || 0) >= 5.0 || a._focused) {
-        parts.push((a.wakeups_per_sec || 0).toFixed(1) + " wake-ups/s");
+        parts.push((a.wakeups_per_sec || 0).toFixed(a.wakeups_per_sec >= 100 ? 0 : 1) + " wake-ups/s");
     }
     if ((a.spike_count || 0) > 0) {
         parts.push(a.spike_count + (a.spike_count === 1 ? " spike" : " spikes"));
@@ -625,7 +729,8 @@ function trendLines(points) {
         t.text = cpu + " s/hour · " + ram + " · " + t.runs.length + (t.runs.length === 1 ? " run" : " runs");
         t.details = t.runs.slice(-6).reverse().map(function(p) {
             return (p.session_label || fmtDateShort(p.ts)) + ": " + num(p.cpu_secs_per_hour || 0) + " s/hour · "
-                + fmtBytes(p.ram_peak_bytes || 0) + " · " + num(p.wakeups_per_sec || 0) + " wake-ups/s";
+                + fmtBytes(p.ram_peak_bytes || 0)
+                + (p.wakeups_per_sec > 0 ? " · " + num(p.wakeups_per_sec) + " wake-ups/s" : "");
         }).join("\n");
     });
     list.sort(function(a, b) { return b.now - a.now; });

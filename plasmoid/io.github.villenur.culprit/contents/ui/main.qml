@@ -22,7 +22,10 @@ PlasmoidItem {
     property bool showAllSpikes: false
     property bool showMoreApps: false
     readonly property int filterIdx: cfg.lastView
-    readonly property int sortIdx: cfg.lastSort
+    readonly property int sortIdx: cfg.lastSort === Logic.SORT_BATTERY && !Backend.hasBattery ? 0 : cfg.lastSort
+    readonly property var answer: Logic.answer(
+        Backend.apps, Backend.rules, Backend.session, Backend.hasBattery, Backend.viewActiveSecs, Backend.isRecording
+    )
     property bool showIgnored: false
     // The latest Focus or Ignore click, for the message with Undo: { rule, id, name, how, before }
     property var lastRule: null
@@ -594,6 +597,49 @@ PlasmoidItem {
                         color: K.Theme.highlightColor
                     }
 
+                    // --- The answer in one sentence, and shortages of the whole computer if any ---
+                    ColumnLayout {
+                        visible: root.answer.text.length > 0 || Backend.shortages.length > 0
+                        Layout.fillWidth: true
+                        spacing: K.Units.smallSpacing
+
+                        Repeater {
+                            model: Backend.shortages
+                            delegate: RowLayout {
+                                id: srow
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: K.Units.smallSpacing
+                                K.Icon {
+                                    source: "dialog-warning-symbolic"
+                                    isMask: true
+                                    color: K.Theme.neutralTextColor
+                                    Layout.preferredWidth: K.Units.iconSizes.small
+                                    Layout.preferredHeight: Layout.preferredWidth
+                                    Layout.alignment: Qt.AlignTop
+                                }
+                                C.Label {
+                                    Layout.fillWidth: true
+                                    text: Logic.shortageText(srow.modelData)
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    color: K.Theme.neutralTextColor
+                                }
+                            }
+                        }
+
+                        C.Label {
+                            // "Nothing unusual" would contradict a shortage.
+                            visible: root.answer.found || (root.answer.text.length > 0 && Backend.shortages.length === 0)
+                            Layout.fillWidth: true
+                            text: root.answer.text
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                            font.weight: root.answer.found ? Font.DemiBold : Font.Normal
+                            opacity: root.answer.found ? 1 : 0.78
+                        }
+                    }
+
                     // --- Segmented strips timeline (......!...!...) ---
                     StripTimeline {
                         visible: Backend.segments.length > 1
@@ -845,7 +891,10 @@ PlasmoidItem {
 
                             C.ComboBox {
                                 model: ["Smart", "CPU time", "CPU %", "GPU %", "RAM", "Wake-ups", "Spikes"]
+                                    .concat(Backend.hasBattery ? ["Battery"] : [])
                                 currentIndex: root.sortIdx
+                                // The list grows once a battery is found, which would lose the choice.
+                                onModelChanged: currentIndex = Qt.binding(() => root.sortIdx)
                                 onActivated: root.cfg.lastSort = currentIndex
                                 Layout.preferredWidth: K.Units.gridUnit * 6
                             }
@@ -875,6 +924,7 @@ PlasmoidItem {
                                 onToggleExpanded: id => root.expandedAppId = (root.expandedAppId === id ? "" : id)
                                 onPinToggled: (id, pin) => Backend.setAppRule(pin ? "pin" : "unpin", id)
                                 recording: Backend.isRecording
+                                cpuThreads: Backend.session?.cpu_threads || 0
                                 onRuleClicked: (rule, id, name, ctrl) => root.clickRule(rule, id, name, ctrl)
                             }
                         }

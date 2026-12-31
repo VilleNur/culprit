@@ -5,10 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::desktop::DesktopCatalog;
-use crate::model::{AppMetrics, BatterySummary, Rules, Segment, Session};
+use crate::json::parse;
+use crate::model::{AppKind, AppMetrics, BatterySummary, Resource, Rules, Segment, Session};
 use crate::opendeck::OpenDeckCatalog;
 use crate::sensors::{SensorReader, SysRoot};
-use crate::session::SessionEngine;
+use crate::session::{SessionEngine, told_shortages};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -32,6 +33,7 @@ fn session() -> Session {
         end_ts: 1000,
         until_ts: 0,
         has_battery: false,
+        cpu_threads: 0,
         session_focused: BTreeSet::new(),
         session_ignored: BTreeSet::new(),
         segments: vec![Segment::new(0, 1000, "start")],
@@ -389,6 +391,232 @@ fn sensitivity_follows_from_the_limits() {
     assert!(!r.set_sensitivity("custom"));
     r.spike_min_secs = 3.0;
     assert_eq!(r.sensitivity(), "custom");
+}
+
+/// A process with a second thread that uses `share` of one core.
+fn with_thread(m: &Machine, pid: u32, name: &str, cpu: f64) {
+    m.process(pid, name, 1.0, cpu, 2, 2);
+    for (tid, n) in [(pid, 0.0), (pid + 1, cpu)] {
+        let ticks = (n * 100.0) as u64;
+        m.write(
+            pid,
+            &format!("task/{tid}/stat"),
+            format!("{tid} ({name}) S 1 0 0 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 100 0"),
+        );
+    }
+}
+
+#[test]
+fn a_thread_that_fills_one_core_is_noticed_also_with_another_app_focused() {
+    for focus in [false, true] {
+        let mut m = Machine::new(&format!("core-{focus}"));
+        if focus {
+            m.rules.focused.insert("app:foc".into());
+            m.process(90, "foc", 1.0, 0.0, 2, 2);
+        }
+        let mut cpu = 0.0;
+        // Steady from the start, so it never is a sudden jump.
+        let mut run = |m: &mut Machine, share: f64, ticks: u32| {
+            for _ in 0..ticks {
+                cpu += 2.0 * share;
+                with_thread(m, 50, "stuck", cpu);
+                if focus {
+                    for _ in 0..3 {
+                        m.tick(0.5, false);
+                    }
+                    m.tick(0.5, true);
+                } else {
+                    m.tick(2.0, true);
+                }
+            }
+        };
+        run(&mut m, 0.7, 20);
+        assert_eq!(m.app("app:stuck").core_full_secs, 0.0);
+        run(&mut m, 0.98, 4);
+        assert_eq!(m.app("app:stuck").cores_full(), 0, "too short to tell");
+        run(&mut m, 0.98, 6);
+        let app = m.app("app:stuck");
+        assert_eq!(app.cores_full(), 1, "focus {focus}");
+        // The first reading of the threads is only a starting point.
+        assert!(close(app.core_full_secs, 18.0), "{}", app.core_full_secs);
+        run(&mut m, 0.1, 3);
+        run(&mut m, 0.98, 4);
+        let app = m.app("app:stuck");
+        assert!(close(app.core_full_longest_secs, 18.0));
+        assert!(close(app.core_full_secs, 24.0));
+    }
+}
+
+#[test]
+fn many_processes_that_share_the_work_do_not_look_like_a_full_core() {
+    let mut m = Machine::new("shared");
+    for i in 1..=30 {
+        for pid in 50..54 {
+            m.process(pid, "worker", 1.0, f64::from(i), 2, 2); // half a core each
+        }
+        m.tick(2.0, true);
+    }
+    assert_eq!(m.app("app:worker").core_full_secs, 0.0);
+}
+
+#[test]
+fn wake_ups_of_all_threads_are_counted_without_focus() {
+    let mut m = Machine::new("wakeups");
+    for i in 0..40u64 {
+        m.process(50, "deck", 1.0, 0.0, 2, 2);
+        m.switches(50, i * 2, i * 600); // 1 + 300 a second, nearly no processor time
+        m.process(60, "quiet", 1.0, 0.0, 2, 2);
+        // One thread: known on every tick, without the files of its threads.
+        m.write(
+            60,
+            "status",
+            format!("VmRSS: 2048 kB\nThreads: 1\nvoluntary_ctxt_switches: {i}\n"),
+        );
+        m.tick(2.0, true);
+    }
+    let deck = m.app("app:deck");
+    let rate = deck.wakeups_per_sec();
+    assert!((270.0..=301.0).contains(&rate), "{rate}");
+    assert!(deck.always_active());
+    let quiet = m.app("app:quiet");
+    assert_eq!(quiet.wakeups_total, 39);
+    assert!(!quiet.always_active());
+}
+
+#[test]
+fn always_active_means_that_an_app_hardly_ever_rests() {
+    let mut m = Machine::new("steady");
+    let (mut steady, mut bursts) = (0.0, 0.0);
+    for i in 0..60 {
+        steady += 0.04; // 2% of a core all the time
+        if i % 4 == 0 {
+            bursts += 1.0; // much more, but it rests in between
+        }
+        m.process(50, "steady", 1.0, steady, 2, 2);
+        m.process(60, "bursts", 1.0, bursts, 2, 2);
+        m.tick(2.0, true);
+        if i == 20 {
+            assert!(!m.app("app:steady").always_active(), "too early to tell");
+        }
+    }
+    assert!(m.app("app:steady").always_active());
+    assert!(!m.app("app:bursts").always_active());
+}
+
+#[test]
+fn quiet_moments_of_kernel_threads_count_too() {
+    let mut m = Machine::new("kernel");
+    for i in 0..50 {
+        // No memory of its own, and a little work every 20 seconds.
+        m.process(50, "kswapd0", 1.0, f64::from(i / 10) * 0.1, 0, 0);
+        m.tick(2.0, true);
+    }
+    let app = m.engine.session.segments[0].apps.values().next().unwrap();
+    assert!(app.present_secs > 60.0, "{}", app.present_secs);
+    assert!(!app.always_active());
+}
+
+#[test]
+fn only_memory_that_keeps_growing_is_marked() {
+    let mut m = Machine::new("growth");
+    let run = |m: &mut Machine, minutes: u64, leaking: bool| {
+        for _ in 0..minutes * 6 {
+            let t = (m.now - 1000.0) as u64;
+            // Up and down all the time, but the lowest point rises 30 MB a minute.
+            let wave = if (t / 10).is_multiple_of(2) { 80 } else { 0 };
+            let leak = if leaking { t / 2 } else { 400 };
+            m.process(50, "leaky", 1.0, 0.0, 500 + leak + wave, 500 + leak + wave);
+            m.process(60, "wavy", 1.0, 0.0, 500 + 5 * wave, 500 + 5 * wave);
+            let opened = if t > 300 { 900 } else { 300 };
+            m.process(70, "opened", 1.0, 0.0, opened, opened);
+            m.tick(10.0, true);
+        }
+    };
+    run(&mut m, 8, true);
+    assert_eq!(m.app("app:leaky").ram_growth_bytes, 0, "too early to tell");
+    run(&mut m, 12, true);
+    let app = m.app("app:leaky");
+    let per_minute = app.ram_growth_bytes as f64 / MIB as f64 / (app.ram_growth_secs / 60.0);
+    assert!((27.0..33.0).contains(&per_minute), "{per_minute}");
+    assert_eq!(m.app("app:wavy").ram_growth_bytes, 0);
+    assert_eq!(m.app("app:opened").ram_growth_bytes, 0);
+    run(&mut m, 6, false);
+    assert_eq!(m.app("app:leaky").ram_growth_bytes, 0, "it stopped");
+}
+
+#[test]
+fn shortages_name_the_app_that_uses_the_most() {
+    let mut m = Machine::new("short");
+    let gb = 1_000_000_000u64;
+    let mut waited = 0.0;
+    let mut run = |m: &mut Machine, ticks: u64, available: u64, wait: f64, vram: u64| {
+        let device = m.dir.join("sys/class/drm/card1/device");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(m.dir.join("sys/class/drm/card1-DP-1")).unwrap();
+        fs::write(device.join("mem_info_vram_total"), format!("{}\n", 16 * gb)).unwrap();
+        fs::write(
+            device.join("mem_info_vram_used"),
+            format!("{}\n", vram * gb),
+        )
+        .unwrap();
+        fs::create_dir_all(m.dir.join("proc/pressure")).unwrap();
+        for _ in 0..ticks {
+            waited += 2e6 * wait;
+            let mem = format!("MemTotal: 32000000 kB\nMemAvailable: {available} kB\n");
+            fs::write(m.dir.join("proc/meminfo"), mem).unwrap();
+            let text = format!(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total={waited}\nfull avg10=0 total=9\n"
+            );
+            fs::write(m.dir.join("proc/pressure/io"), text).unwrap();
+            m.process(50, "large", 1.0, 0.0, 900, 900);
+            m.process(60, "copier", 1.0, 0.0, 20, 20);
+            let done = m.now as u64 * 1_000_000;
+            m.write(60, "io", format!("read_bytes: {done}\nwrite_bytes: 0\n"));
+            m.tick(2.0, true);
+        }
+    };
+    let told = |m: &Machine| {
+        let s = &m.engine.session;
+        let list = told_shortages(s, &[], &s.merged_apps(), &m.rules);
+        list.into_iter()
+            .map(|(r, secs, who)| (r, secs, who.unwrap_or_default().to_lowercase()))
+            .collect::<Vec<_>>()
+    };
+    run(&mut m, 20, 16_000_000, 0.05, 8);
+    assert!(told(&m).is_empty());
+    run(&mut m, 4, 1_000_000, 0.05, 8);
+    assert_eq!(told(&m), [(Resource::Memory, 8.0, "large".into())]);
+    // A short one that is over isn't worth telling.
+    run(&mut m, 2, 16_000_000, 0.05, 8);
+    assert!(told(&m).is_empty());
+    run(&mut m, 20, 16_000_000, 0.6, 8);
+    run(&mut m, 2, 16_000_000, 0.0, 8);
+    assert_eq!(told(&m), [(Resource::Disk, 40.0, "copier".into())]);
+    run(&mut m, 4, 16_000_000, 0.0, 16);
+    assert_eq!(told(&m)[1].0, Resource::GraphicsMemory);
+
+    // Ignored apps aren't named, and everything survives being saved.
+    m.rules.ignored.insert("app:copier".into());
+    assert_eq!(told(&m)[0].2, "");
+    let saved = Session::from_json(&m.engine.session.to_json()).unwrap();
+    let (a, b) = (
+        saved.merged_shortages(&[]),
+        m.engine.session.merged_shortages(&[]),
+    );
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    assert_eq!(a[&Resource::Disk].secs, b[&Resource::Disk].secs);
+}
+
+#[test]
+fn wake_ups_of_the_main_thread_only_are_not_compared_with_all_threads() {
+    let mut app = AppMetrics::new("app:x".into(), "X".into(), String::new(), AppKind::App);
+    app.wakeups_total = 500;
+    let new = app.to_json(10.0, None);
+    assert_eq!(AppMetrics::from_json(&new).unwrap().wakeups_total, 500);
+    // Saved by an early version.
+    let old = parse(r#"{"id": "app:x", "wakeups_total": 500, "cpu_secs": 3}"#).unwrap();
+    let old = AppMetrics::from_json(&old).unwrap();
+    assert_eq!((old.wakeups_total, old.cpu_secs), (0, 3.0));
 }
 
 #[test]

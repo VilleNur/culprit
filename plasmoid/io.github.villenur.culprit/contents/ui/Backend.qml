@@ -20,6 +20,7 @@ QtObject {
     property var battery: null
     property var apps: []
     property var spikes: []
+    property var shortages: []
     property var rules: ({
         pinned: [], focused: [], ignored: [], seen_names: {}, seen_apps: {},
         normal_ms: 2000, focus_ms: 500, focus_only: false,
@@ -67,6 +68,7 @@ QtObject {
                     backend.battery = s.battery || null
                     backend.apps = s.apps || []
                     backend.spikes = s.spikes || []
+                    backend.shortages = s.shortages || []
                     if (s.rules) backend.rules = s.rules
                     backend.historyCount = s.history_count || 0
                     backend.storageBytes = s.storage_bytes || 0

@@ -39,7 +39,7 @@ cat <<JSON
     "inhibit_sleep": false,
     "start_ts": $start,
     "end_ts": $now,
-    "until_ts": 0,
+    "until_ts": 0, "cpu_threads": 16,
     "active_secs": 2520.0,
     "segment_count": 2
   },
@@ -68,7 +68,7 @@ cat <<JSON
       "gpu_secs": 115.0, "gpu_avg_pct": 4.6, "gpu_peak_pct": 42.0, "gpu_last_pct": 3.2,
       "gpu_engines": {"gfx_secs": 82.5, "video_secs": 32.5},
       "vram_last_bytes": 0, "vram_peak_bytes": 0, "gtt_last_bytes": 402653184, "gtt_peak_bytes": 469762048,
-      "wakeups_total": 310000, "wakeups_per_sec": 123.0, "io_read_bytes": 88080384, "io_write_bytes": 14680064,
+      "wakeups_total": 310000, "wakeups_per_sec": 523.0, "always_active": true, "cores_full": 1, "core_full_secs": 190, "core_full_longest_secs": 84, "io_read_bytes": 88080384, "io_write_bytes": 14680064,
       "fd_first": 210, "fd_last": 238, "fd_peak": 254, "proc_last": 9, "proc_peak": 11,
       "child_names": ["browser", "Web Content", "RDD Process", "Socket Process"],
       "top_threads": [{"name": "Compositor", "cpu_pct": 1.8, "cpu_secs": 42.0}, {"name": "MediaDecoder", "cpu_pct": 0.9, "cpu_secs": 21.0}],

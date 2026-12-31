@@ -78,16 +78,27 @@ pub struct ProcSample {
     pub app: ResolvedApp,
     pub cpu_ticks: u64,
     pub rss_bytes: u64,
-    pub wakeups: u64,
-    /// True when `wakeups` covers all threads (Focus), false for the main thread only.
-    /// The two can't be compared with each other.
-    pub wakeups_all_threads: bool,
+    /// Context switches of all threads together, or None when they weren't read on this tick.
+    pub wakeups: Option<u64>,
     /// Bytes (read, written), or None when they couldn't be read.
     pub io: Option<(u64, u64)>,
     /// None when DRM was not probed on this tick (prevents false zeroing / spikes).
     pub drm: Option<DrmUsage>,
     pub fd_count: Option<u32>,
+    /// Processor time by thread. Read with Focus, and when the process may be filling a core.
     pub threads: Vec<(u32, String, u64)>,
+}
+
+/// Counters that tell whether the whole computer is short of something.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Strain {
+    pub mem_total: u64,
+    pub mem_available: u64,
+    /// Microseconds since boot in which some program waited for memory or for the disk.
+    pub mem_wait_us: Option<u64>,
+    pub io_wait_us: Option<u64>,
+    /// Fullest graphics card with its own memory: (used, total).
+    pub vram: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,8 +113,9 @@ pub struct BatteryReading {
 pub struct SystemSnapshot {
     pub boottime_secs: f64,
     pub cpu_total_ticks: u64,
-    #[allow(dead_code)]
     pub cpu_cores: u32,
+    /// None on ticks that read only the focused apps.
+    pub strain: Option<Strain>,
     pub plasma_pid: Option<u32>,
     pub battery: BatteryReading,
     /// All live process keys observed in /proc during this tick (used to prune exited processes even in focus_only).
@@ -122,6 +134,11 @@ const SETTLE_SECS: f64 = 5.0;
 const PSS_SECS: f64 = 60.0;
 const PSS_FOCUS_SECS: f64 = 5.0;
 const DRM_LOOK_SECS: f64 = 30.0;
+const WAKEUPS_SECS: f64 = 10.0;
+/// A process that used this much of one core may have a thread that fills it.
+const BUSY_CORE_SHARE: f64 = 0.85;
+/// Smaller amounts are set aside for integrated graphics, and always nearly full.
+const MIN_VRAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// When a slow reading was last done for a process: on first sight, once more when the
 /// process has settled, then at a fixed interval.
@@ -172,6 +189,9 @@ pub struct SensorReader {
     id_cache: HashMap<ProcKey, CachedProcIdentity>,
     pss: HashMap<ProcKey, PssState>,
     drm: HashMap<ProcKey, DrmState>,
+    wakeups: HashMap<ProcKey, SlowTimer>,
+    /// Processor time of each process at its previous reading: (ticks, seconds since boot).
+    cpu: HashMap<ProcKey, (u64, f64)>,
     pub clock_ticks_per_sec: f64,
 }
 
@@ -184,6 +204,8 @@ impl SensorReader {
             id_cache: HashMap::new(),
             pss: HashMap::new(),
             drm: HashMap::new(),
+            wakeups: HashMap::new(),
+            cpu: HashMap::new(),
             clock_ticks_per_sec: clk_tck(),
         }
     }
@@ -227,6 +249,82 @@ impl SensorReader {
         let (usage, files) = read_proc_drm(fdinfo);
         self.drm.insert(key, DrmState { timer, files });
         usage
+    }
+
+    /// Wake-ups of all threads. Free for a process with one thread, otherwise read now and then.
+    fn wakeups(
+        &mut self,
+        key: ProcKey,
+        pdir: &Path,
+        status: &ProcStatus,
+        now: f64,
+        focused: bool,
+    ) -> Option<u64> {
+        if status.threads == Some(1) {
+            return Some(status.switches);
+        }
+        let old = self.wakeups.get(&key);
+        if !focused && !SlowTimer::is_due(old, now, WAKEUPS_SECS) {
+            return None;
+        }
+        let timer = SlowTimer::next(old, now);
+        self.wakeups.insert(key, timer);
+        read_all_thread_switches(&pdir.join("task"))
+    }
+
+    /// True when the process used nearly a whole core or more since its previous reading.
+    fn may_fill_a_core(&mut self, key: ProcKey, ticks: u64, now: f64) -> bool {
+        let Some((before, at)) = self.cpu.insert(key, (ticks, now)) else {
+            return false;
+        };
+        let secs = ticks.saturating_sub(before) as f64 / self.clock_ticks_per_sec;
+        now > at && secs >= (now - at) * BUSY_CORE_SHARE
+    }
+
+    fn read_strain(&self) -> Strain {
+        let mem = read_to_string(self.root.proc.join("meminfo")).unwrap_or_default();
+        let kb = |name: &str| {
+            mem.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let waited = |name: &str| {
+            let text = read_to_string(self.root.proc.join("pressure").join(name))?;
+            let some = text.lines().find(|l| l.starts_with("some "))?;
+            some.rsplit_once("total=")?.1.trim().parse().ok()
+        };
+        let mut vram: Option<(u64, u64)> = None;
+        for card in fs::read_dir(self.root.sys.join("class/drm"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = card.file_name();
+            // card1, but not its connectors such as card1-DP-1.
+            if !name
+                .to_str()
+                .and_then(|n| n.strip_prefix("card"))
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            let bytes = |f: &str| read_f64(card.path().join("device").join(f)).map(|v| v as u64);
+            if let (Some(used), Some(total)) =
+                (bytes("mem_info_vram_used"), bytes("mem_info_vram_total"))
+                && total >= MIN_VRAM_BYTES
+                && vram.is_none_or(|(u, t)| used as f64 / total as f64 > u as f64 / t as f64)
+            {
+                vram = Some((used, total));
+            }
+        }
+        Strain {
+            mem_total: kb("MemTotal:") * 1024,
+            mem_available: kb("MemAvailable:") * 1024,
+            mem_wait_us: waited("memory"),
+            io_wait_us: waited("io"),
+            vram,
+        }
     }
 
     pub fn reload_opendeck(&mut self) {
@@ -300,7 +398,7 @@ impl SensorReader {
     }
 
     /// Capture a system snapshot.
-    /// - `focused_ids`: app IDs receiving faster & deeper reads (all-thread context switches, threads, FD counts, PSS).
+    /// - `focused_ids`: app IDs receiving faster & deeper reads (wake-ups and threads on every tick, FD counts, PSS).
     /// - `only_focused`: when true AND `focused_ids` is non-empty, skips reading metrics for non-focused apps.
     /// - `read_drm`: whether to read graphics use on this tick (always read for focused apps).
     pub fn snapshot(
@@ -312,6 +410,7 @@ impl SensorReader {
         let boottime_secs = self.read_boottime();
         let (cpu_total_ticks, cpu_cores) = read_cpu_stat(&self.root.proc.join("stat"));
         let battery = self.read_battery();
+        let strain = (!only_focused).then(|| self.read_strain());
 
         let mut procs = HashMap::new();
         let mut live_keys = HashSet::new();
@@ -322,6 +421,7 @@ impl SensorReader {
                 boottime_secs,
                 cpu_total_ticks,
                 cpu_cores,
+                strain,
                 plasma_pid,
                 battery,
                 live_keys,
@@ -492,16 +592,16 @@ impl SensorReader {
                 continue;
             }
 
-            let (rss_bytes, main_switches) = read_proc_status(&rp.pdir.join("status"));
-            let mem_bytes =
-                self.memory_bytes(rp.key, &rp.pdir, rss_bytes, boottime_secs, is_focused);
-
-            // Context switches: main thread normally, all threads with Focus.
-            let all_switches = if is_focused {
-                read_all_thread_switches(&rp.pdir.join("task"))
-            } else {
-                None
-            };
+            let status = read_proc_status(&rp.pdir.join("status"));
+            let mem_bytes = self.memory_bytes(
+                rp.key,
+                &rp.pdir,
+                status.rss_bytes,
+                boottime_secs,
+                is_focused,
+            );
+            let wakeups = self.wakeups(rp.key, &rp.pdir, &status, boottime_secs, is_focused);
+            let busy = self.may_fill_a_core(rp.key, rp.cpu_ticks, boottime_secs);
             let io = read_proc_io(&rp.pdir.join("io"));
             let drm = (read_drm || is_focused)
                 .then(|| self.drm_usage(rp.key, &rp.pdir.join("fdinfo"), boottime_secs));
@@ -513,7 +613,7 @@ impl SensorReader {
             } else {
                 None
             };
-            let threads = if is_focused {
+            let threads = if is_focused || busy {
                 read_proc_threads(&rp.pdir.join("task"))
             } else {
                 Vec::new()
@@ -527,8 +627,7 @@ impl SensorReader {
                     app,
                     cpu_ticks: rp.cpu_ticks,
                     rss_bytes: mem_bytes,
-                    wakeups: all_switches.unwrap_or(main_switches),
-                    wakeups_all_threads: all_switches.is_some(),
+                    wakeups,
                     io,
                     drm,
                     fd_count,
@@ -541,11 +640,14 @@ impl SensorReader {
         self.id_cache.retain(|k, _| live_keys.contains(k));
         self.pss.retain(|k, _| live_keys.contains(k));
         self.drm.retain(|k, _| live_keys.contains(k));
+        self.wakeups.retain(|k, _| live_keys.contains(k));
+        self.cpu.retain(|k, _| live_keys.contains(k));
 
         SystemSnapshot {
             boottime_secs,
             cpu_total_ticks,
             cpu_cores,
+            strain,
             plasma_pid,
             battery,
             live_keys,
@@ -630,38 +732,47 @@ fn read_cmdline(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Returns (rss_bytes, total_context_switches).
-fn read_proc_status(path: &Path) -> (u64, u64) {
-    let Some(s) = read_to_string(path) else {
-        return (0, 0);
-    };
-    let mut rss_kb = 0u64;
-    let mut vol = 0u64;
-    let mut nonvol = 0u64;
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            rss_kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|x| x.parse::<u64>().ok())
-                .unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
-            vol = rest.trim().parse::<u64>().unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-            nonvol = rest.trim().parse::<u64>().unwrap_or(0);
-        }
-    }
-    (rss_kb * 1024, vol + nonvol)
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcStatus {
+    rss_bytes: u64,
+    /// Context switches of the thread the file belongs to.
+    switches: u64,
+    threads: Option<u64>,
 }
 
-/// Sum voluntary + nonvoluntary context switches across all threads of a focused process.
+fn read_proc_status(path: &Path) -> ProcStatus {
+    let mut out = ProcStatus::default();
+    let Some(s) = read_to_string(path) else {
+        return out;
+    };
+    for line in s.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let number = || {
+            rest.split_whitespace()
+                .next()
+                .and_then(|x| x.parse::<u64>().ok())
+        };
+        match name {
+            "VmRSS" => out.rss_bytes = number().unwrap_or(0) * 1024,
+            "Threads" => out.threads = number(),
+            "voluntary_ctxt_switches" | "nonvoluntary_ctxt_switches" => {
+                out.switches += number().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Sum voluntary + nonvoluntary context switches across all threads of a process.
 fn read_all_thread_switches(task_dir: &Path) -> Option<u64> {
     let rd = fs::read_dir(task_dir).ok()?;
     let mut total = 0u64;
     let mut any = false;
     for entry in rd.flatten() {
-        let (_, sw) = read_proc_status(&entry.path().join("status"));
-        total = total.saturating_add(sw);
+        total += read_proc_status(&entry.path().join("status")).switches;
         any = true;
     }
     any.then_some(total)
@@ -1049,7 +1160,7 @@ mod tests {
         assert_eq!(p.app.id, "app:notesapp");
         assert_eq!(p.cpu_ticks, 50);
         // Focused app sums context switches across ALL threads (125 + 310 = 435) (bug #12)
-        assert_eq!(p.wakeups, 435);
+        assert_eq!(p.wakeups, Some(435));
 
         // Steam/Proton scope picks SpaceGame, NOT python3 or services.exe (bug #14)
         let game_p = snap.procs.get(&(2003, 5102)).expect("game proc");

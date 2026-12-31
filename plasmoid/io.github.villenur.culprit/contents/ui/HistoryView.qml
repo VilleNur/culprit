@@ -198,7 +198,9 @@ ColumnLayout {
                                 parts.push("GPU " + m.base_gpu_avg_pct.toFixed(1) + "% → " + ts.map(t => t.gpu_avg_pct.toFixed(1) + "%").join(" → "))
                             }
 
-                            const anyWake = (m.base_wakeups_sec || 0) >= 5 || ts.some(t => (t.wakeups_sec || 0) >= 5)
+                            // 0 also means unknown: the first versions didn't count all threads.
+                            const wakes = [m.base_wakeups_sec || 0].concat(ts.map(t => t.wakeups_sec || 0))
+                            const anyWake = wakes.every(n => n > 0) && wakes.some(n => n >= 5)
                             if (anyWake) {
                                 parts.push("Wake-ups " + Math.round(m.base_wakeups_sec) + " → " + ts.map(t => Math.round(t.wakeups_sec)).join(" → ") + "/s")
                             }

@@ -19,7 +19,7 @@ use json::{Value, obj};
 use model::{AppMetrics, Rules, Session, compute_battery_shares, round1};
 use opendeck::OpenDeckCatalog;
 use sensors::{SensorReader, SysRoot};
-use session::{compare_sessions_multi, fmt_bytes, fmt_duration, format_report};
+use session::{compare_sessions_multi, fmt_bytes, fmt_duration, format_report, told_shortages};
 use storage::{Store, now_unix};
 
 fn main() {
@@ -162,6 +162,7 @@ fn build_status_json(
     let mut selected_segment = Value::Null;
     let mut selected_segments_val = Value::Arr(vec![]);
     let mut view_active_secs = 0.0;
+    let mut shortages_val = Value::Arr(vec![]);
 
     if let Some(s) = session {
         let eff_rules = rules.with_session(s);
@@ -233,6 +234,21 @@ fn build_status_json(
                 .collect(),
         );
         battery_val = bat.to_json();
+        let going_on = s.merged_shortages(&valid_indices);
+        shortages_val = Value::Arr(
+            told_shortages(s, &valid_indices, &apps_map, &eff_rules)
+                .into_iter()
+                .map(|(resource, secs, user)| {
+                    let now = s.state == "recording" && going_on[&resource].now;
+                    obj([
+                        ("kind", Value::Str(resource.as_str().into())),
+                        ("secs", Value::Num(round1(secs))),
+                        ("now", Value::Bool(now)),
+                        ("app_name", user.map_or(Value::Null, Value::Str)),
+                    ])
+                })
+                .collect(),
+        );
 
         sess_val = obj([
             ("id", Value::Str(s.id.clone())),
@@ -244,6 +260,7 @@ fn build_status_json(
             ("start_ts", Value::Num(s.start_ts as f64)),
             ("end_ts", Value::Num(s.end_ts as f64)),
             ("until_ts", Value::Num(s.until_ts as f64)),
+            ("cpu_threads", Value::Num(f64::from(s.cpu_threads))),
             (
                 "session_focused",
                 Value::Arr(s.session_focused.iter().cloned().map(Value::Str).collect()),
@@ -273,6 +290,7 @@ fn build_status_json(
         ("battery", battery_val),
         ("apps", apps_val),
         ("spikes", spikes_val),
+        ("shortages", shortages_val),
         ("rules", rules.to_json()),
         ("history_count", Value::Num(store.count_history() as f64)),
         ("storage_bytes", Value::Num(store.storage_bytes() as f64)),

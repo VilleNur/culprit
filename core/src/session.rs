@@ -7,11 +7,11 @@ use std::fs;
 
 use crate::json::{Value, obj};
 use crate::model::{
-    AppKind, AppMetrics, Rules, SeenApp, Segment, Session, SpikeEvent, ThreadStat, TrendPoint,
-    compute_battery_shares, round1, round2,
+    AppKind, AppMetrics, BUSY_SHARE, Resource, Rules, SeenApp, Segment, Session, SpikeEvent,
+    ThreadStat, TrendPoint, compute_battery_shares, energy_weight, round1, round2,
 };
 use crate::sensors::{
-    DrmClient, DrmUsage, ProcKey, ProcSample, SystemSnapshot, is_xe_video_engine,
+    DrmClient, DrmUsage, ProcKey, ProcSample, Strain, SystemSnapshot, is_xe_video_engine,
 };
 
 #[derive(Clone, Debug)]
@@ -32,8 +32,7 @@ struct PendingSpike {
 #[derive(Clone, Debug)]
 struct PrevProc {
     cpu_ticks: u64,
-    wakeups: u64,
-    wakeups_all_threads: bool,
+    wakeups: Option<u64>,
     io: Option<(u64, u64)>,
     drm: Option<PrevDrm>,
     last_total_cpu_ticks: u64,
@@ -70,9 +69,8 @@ impl PrevProc {
     fn next(cur: &ProcSample, prev: Option<&PrevProc>, total_cpu_ticks: u64, now: f64) -> Self {
         Self {
             cpu_ticks: cur.cpu_ticks,
-            wakeups: cur.wakeups,
-            wakeups_all_threads: cur.wakeups_all_threads,
             // Not read now means unknown, not zero: keep the older counters.
+            wakeups: cur.wakeups.or(prev.and_then(|p| p.wakeups)),
             io: cur.io.or(prev.and_then(|p| p.io)),
             drm: PrevDrm::next(cur.drm.as_ref(), prev.and_then(|p| p.drm.as_ref()), now),
             last_total_cpu_ticks: total_cpu_ticks,
@@ -157,6 +155,98 @@ pub struct IngestResult {
     pub new_spikes: Vec<SpikeEvent>,
 }
 
+/// A thread that uses this much of a core fills it. The rest goes to other small jobs there.
+const CORE_FULL_SHARE: f64 = 0.9;
+
+/// Memory is compared as its lowest value in each window: ups and downs inside one don't matter.
+const RAM_WINDOW_SECS: f64 = 120.0;
+/// Growing means that it rose in this many windows in a row, and by enough in total.
+const RAM_MIN_RISES: u32 = 5;
+const RAM_MIN_STEP: u64 = 1024 * 1024;
+const RAM_MIN_GROWTH: u64 = 100 * 1024 * 1024;
+
+/// The computer is short of memory when less than this share is available, or when programs wait
+/// for memory this much of the time.
+const LOW_MEMORY_SHARE: f64 = 0.08;
+const MEMORY_WAIT_SHARE: f64 = 0.1;
+const DISK_WAIT_SHARE: f64 = 0.25;
+const FULL_VRAM_SHARE: f64 = 0.95;
+
+/// What is followed over time for one app within a part.
+#[derive(Clone, Debug)]
+struct AppWatch {
+    /// How long a core has been full without a break.
+    core_full_secs: f64,
+    window_start: f64,
+    window_low: u64,
+    previous_low: Option<u64>,
+    rises: u32,
+    /// Where the growth began: (time, bytes).
+    rising_from: (f64, u64),
+}
+
+impl AppWatch {
+    fn new(now: f64) -> Self {
+        Self {
+            core_full_secs: 0.0,
+            window_start: now,
+            window_low: u64::MAX,
+            previous_low: None,
+            rises: 0,
+            rising_from: (now, 0),
+        }
+    }
+
+    /// Returns the growth (bytes, seconds) each time a window ends, (0, 0) when there is none.
+    fn memory(&mut self, bytes: u64, now: f64) -> Option<(u64, f64)> {
+        self.window_low = self.window_low.min(bytes);
+        if now - self.window_start < RAM_WINDOW_SECS {
+            return None;
+        }
+        let low = self.window_low;
+        if self.previous_low.is_some_and(|p| low >= p + RAM_MIN_STEP) {
+            self.rises += 1;
+        } else {
+            self.rises = 0;
+            self.rising_from = (now, low);
+        }
+        self.previous_low = Some(low);
+        self.window_low = u64::MAX;
+        self.window_start = now;
+        let (since, from) = self.rising_from;
+        let grown = low.saturating_sub(from);
+        if self.rises >= RAM_MIN_RISES && grown >= RAM_MIN_GROWTH.max(from / 10) {
+            Some((grown, now - since))
+        } else {
+            Some((0, 0.0))
+        }
+    }
+}
+
+/// Which resources are short, from two readings `secs` apart.
+fn shortages_between(before: &Strain, cur: &Strain, secs: f64) -> [(Resource, bool); 3] {
+    let waited = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => b.saturating_sub(a) as f64 / 1e6 / secs.max(0.1),
+        _ => 0.0,
+    };
+    let low =
+        cur.mem_total > 0 && (cur.mem_available as f64) < cur.mem_total as f64 * LOW_MEMORY_SHARE;
+    let vram_full = cur
+        .vram
+        .is_some_and(|(used, total)| used as f64 >= total as f64 * FULL_VRAM_SHARE);
+    [
+        (
+            Resource::Memory,
+            low || waited(before.mem_wait_us, cur.mem_wait_us) >= MEMORY_WAIT_SHARE,
+        ),
+        (
+            Resource::Disk,
+            waited(before.io_wait_us, cur.io_wait_us) >= DISK_WAIT_SHARE,
+        ),
+        (Resource::GraphicsMemory, vram_full),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct FullScan {
     boottime: f64,
@@ -179,6 +269,9 @@ pub struct SessionEngine {
     prev_procs: HashMap<ProcKey, PrevProc>,
     prev_thread_ticks: HashMap<(ProcKey, u32), (String, u64)>,
     pending_spikes: HashMap<(String, String), PendingSpike>,
+    watches: HashMap<String, AppWatch>,
+    /// The latest shortage counters and when they were read.
+    prev_strain: Option<(Strain, f64)>,
     clock_ticks_per_sec: f64,
 }
 
@@ -201,6 +294,8 @@ impl SessionEngine {
             prev_procs: HashMap::new(),
             prev_thread_ticks: HashMap::new(),
             pending_spikes: HashMap::new(),
+            watches: HashMap::new(),
+            prev_strain: None,
             clock_ticks_per_sec: clock_ticks_per_sec.max(1.0),
         }
     }
@@ -243,6 +338,8 @@ impl SessionEngine {
         self.has_baseline = false;
         self.prev_procs.clear();
         self.prev_thread_ticks.clear();
+        self.watches.clear();
+        self.prev_strain = None;
     }
 
     /// Feed a new snapshot into the active segment.
@@ -257,6 +354,7 @@ impl SessionEngine {
     ) -> IngestResult {
         self.session.has_battery = self.session.has_battery || snap.battery.present;
         self.session.end_ts = now_ts;
+        self.session.cpu_threads = snap.cpu_cores;
 
         if self.session.segments.is_empty() {
             self.session.segments.push(Segment::new(0, now_ts, "start"));
@@ -329,6 +427,8 @@ impl SessionEngine {
             child_names: Vec<String>,
             focused: bool,
             threads: Vec<ThreadStat>,
+            /// Threads that filled a whole core since the previous reading.
+            full_threads: u32,
         }
 
         let mut per_app: HashMap<String, TickApp> = HashMap::new();
@@ -353,11 +453,9 @@ impl SessionEngine {
                         (now_elapsed - p.last_elapsed_secs).max(0.1),
                         snap.cpu_total_ticks.saturating_sub(p.last_total_cpu_ticks),
                         cur.cpu_ticks.saturating_sub(p.cpu_ticks),
-                        // Main thread and all threads are different counters.
-                        if cur.wakeups_all_threads == p.wakeups_all_threads {
-                            cur.wakeups.saturating_sub(p.wakeups)
-                        } else {
-                            0
+                        match (cur.wakeups, p.wakeups) {
+                            (Some(n), Some(before)) => n.saturating_sub(before),
+                            _ => 0,
                         },
                         match (cur.io, p.io) {
                             (Some((r, w)), Some((pr, pw))) => {
@@ -382,7 +480,7 @@ impl SessionEngine {
                         secs,
                         total,
                         cur.cpu_ticks,
-                        cur.wakeups,
+                        cur.wakeups.unwrap_or(0),
                         cur.io.unwrap_or((0, 0)),
                     )
                 } else {
@@ -402,21 +500,23 @@ impl SessionEngine {
                 .map(|d| gpu_delta(d, prev_drm, new_proc_secs, now_elapsed));
 
             let mut proc_threads = Vec::new();
-            if focused {
-                for (tid, tname, tticks) in &cur.threads {
-                    next_threads.insert((*key, *tid), (tname.clone(), *tticks));
-                    if let Some((_, prev_t)) = self.prev_thread_ticks.get(&(*key, *tid)) {
-                        let d = tticks.saturating_sub(*prev_t);
-                        if d > 0 && total_cpu_delta > 0 {
-                            let pct = (d as f64 * 100.0) / total_cpu_delta as f64;
-                            let secs = d as f64 / self.clock_ticks_per_sec;
-                            proc_threads.push(ThreadStat {
-                                name: tname.clone(),
-                                cpu_pct: pct,
-                                cpu_secs: secs,
-                            });
-                        }
-                    }
+            let mut full_threads = 0;
+            for (tid, tname, tticks) in &cur.threads {
+                next_threads.insert((*key, *tid), (tname.clone(), *tticks));
+                let Some((_, before)) = self.prev_thread_ticks.get(&(*key, *tid)) else {
+                    continue;
+                };
+                let d = tticks.saturating_sub(*before);
+                let secs = d as f64 / self.clock_ticks_per_sec;
+                if secs >= proc_dt * CORE_FULL_SHARE {
+                    full_threads += 1;
+                }
+                if focused && d > 0 && total_cpu_delta > 0 {
+                    proc_threads.push(ThreadStat {
+                        name: tname.clone(),
+                        cpu_pct: (d as f64 * 100.0) / total_cpu_delta as f64,
+                        cpu_secs: secs,
+                    });
                 }
             }
 
@@ -447,6 +547,7 @@ impl SessionEngine {
                     child_names: Vec::new(),
                     focused,
                     threads: Vec::new(),
+                    full_threads: 0,
                 });
 
             entry.cpu_ticks += cpu_ticks;
@@ -478,6 +579,7 @@ impl SessionEngine {
                 entry.child_names.push(cur.comm.clone());
             }
             entry.threads.extend(proc_threads);
+            entry.full_threads += full_threads;
         }
 
         // Prune exited processes using live_keys even during focus_only ticks!
@@ -520,6 +622,35 @@ impl SessionEngine {
             }
         }
 
+        // Is the whole computer short of something, and who uses it?
+        if let Some(cur) = snap.strain {
+            let previous = self.prev_strain.replace((cur.clone(), now_elapsed));
+            if let Some((before, at)) = previous {
+                let secs = now_elapsed - at;
+                for (resource, short) in shortages_between(&before, &cur, secs) {
+                    if !short {
+                        if let Some(st) = seg.shortages.get_mut(&resource) {
+                            st.now = false;
+                        }
+                        continue;
+                    }
+                    let st = seg.shortages.entry(resource).or_default();
+                    st.now = true;
+                    st.secs += secs;
+                    for (id, t) in &per_app {
+                        let used = match resource {
+                            Resource::Memory => t.rss_bytes as f64 * secs,
+                            Resource::GraphicsMemory => t.vram_bytes as f64 * secs,
+                            Resource::Disk => (t.io_read + t.io_write) as f64,
+                        };
+                        if used > 0.0 {
+                            *st.used_by.entry(id.clone()).or_default() += used;
+                        }
+                    }
+                }
+            }
+        }
+
         struct SpikeCandidate {
             app_id: String,
             app_name: String,
@@ -550,7 +681,9 @@ impl SessionEngine {
             let gpu_secs = t.gfx_secs + t.video_secs;
             let app_dt = t.known_dt.unwrap_or(t.new_dt);
 
-            let is_notable = t.cpu_ticks > 0
+            // Once seen, always counted: otherwise only its busy moments would be in the averages.
+            let is_notable = seg.apps.contains_key(&app_id)
+                || t.cpu_ticks > 0
                 || t.rss_bytes > 0
                 || gpu_secs > 0.0
                 || t.vram_bytes > 0
@@ -629,8 +762,27 @@ impl SessionEngine {
             app.io_write_bytes += t.io_write;
 
             if on_battery_now {
-                app.on_battery_energy_weight +=
-                    cpu_secs * 1.0 + gpu_secs * 1.6 + (t.wakeups as f64) * 0.00015;
+                app.on_battery_energy_weight += energy_weight(cpu_secs, gpu_secs, t.wakeups);
+            }
+
+            if cpu_secs >= app_dt * BUSY_SHARE {
+                app.busy_secs += app_dt;
+            }
+            let watch = self
+                .watches
+                .entry(app_id.clone())
+                .or_insert_with(|| AppWatch::new(now_elapsed));
+            if t.full_threads > 0 {
+                watch.core_full_secs += app_dt;
+                app.core_full_secs += app_dt;
+                app.core_full_thread_secs += app_dt * f64::from(t.full_threads);
+                app.core_full_longest_secs = app.core_full_longest_secs.max(watch.core_full_secs);
+            } else {
+                watch.core_full_secs = 0.0;
+            }
+            if let Some((bytes, secs)) = watch.memory(t.rss_bytes, now_elapsed) {
+                app.ram_growth_bytes = bytes;
+                app.ram_growth_secs = secs;
             }
 
             if let Some(fds) = t.fd_count {
@@ -726,6 +878,12 @@ impl SessionEngine {
             }
         }
 
+        // A tick that skipped a process doesn't lose the starting point of its threads.
+        for (k, v) in std::mem::take(&mut self.prev_thread_ticks) {
+            if !snap.procs.contains_key(&k.0) && snap.live_keys.contains(&k.0) {
+                next_threads.insert(k, v);
+            }
+        }
         self.prev_thread_ticks = next_threads;
         self.prev_boottime = snap.boottime_secs;
         self.prev_wall_ts = now_ts;
@@ -772,6 +930,7 @@ impl SessionEngine {
             seg.battery.discharging_now = snap.battery.discharging;
             seg.battery.last_watts = snap.battery.watts;
         }
+        self.prev_strain = snap.strain.clone().map(|s| (s, self.elapsed_active_secs));
         self.prev_procs.clear();
         for (key, p) in &snap.procs {
             let first = PrevProc::next(p, None, snap.cpu_total_ticks, self.elapsed_active_secs);
@@ -1302,6 +1461,16 @@ pub fn format_report_with_redactions(
         .collect();
     list.sort_by(|a, b| b.cpu_secs.total_cmp(&a.cpu_secs));
 
+    for (resource, secs, user) in told_shortages(session, &valid_indices, &apps, &eff_rules) {
+        let what = match resource {
+            Resource::Memory => "Memory was nearly full",
+            Resource::Disk => "Programs waited for the disk",
+            Resource::GraphicsMemory => "Graphics memory was nearly full",
+        };
+        let who = user.map_or(String::new(), |u| format!(" · Most used by {}", scrub(&u)));
+        out.push_str(&format!("{what} for {}{who}\n", fmt_duration(secs)));
+    }
+
     out.push_str("\nTop apps (CPU % is of all cores combined):\n");
     for a in list.into_iter().take(20) {
         let tag = match a.kind {
@@ -1314,7 +1483,7 @@ pub fn format_report_with_redactions(
             .map(|p| format!(" · ~{p:.0}% battery"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} wake-ups/s{bat_s}\n",
+            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} wake-ups/s{bat_s}{}\n",
             scrub(&a.name),
             a.cpu_avg_pct(active),
             fmt_duration(a.cpu_secs),
@@ -1323,6 +1492,7 @@ pub fn format_report_with_redactions(
             fmt_bytes(a.ram_peak_bytes),
             a.gpu_avg_pct(active),
             a.wakeups_per_sec(),
+            report_marks(a),
         ));
     }
 
@@ -1347,6 +1517,53 @@ pub fn format_report_with_redactions(
                 sp.duration_secs
             ));
         }
+    }
+    out
+}
+
+/// Shortages worth telling: what, for how long, and the name of the largest user that isn't ignored.
+pub fn told_shortages(
+    session: &Session,
+    parts: &[usize],
+    apps: &BTreeMap<String, AppMetrics>,
+    rules: &Rules,
+) -> Vec<(Resource, f64, Option<String>)> {
+    let recording = session.state == "recording";
+    session
+        .merged_shortages(parts)
+        .into_iter()
+        .filter(|(_, st)| st.is_notable(recording))
+        .map(|(resource, st)| {
+            let user = st.users().into_iter().find_map(|id| {
+                let a = apps.get(id)?;
+                let hidden = rules.ignored.contains(id)
+                    || (a.kind == AppKind::System && rules.ignored.contains("group:system"));
+                (!hidden).then(|| a.name.clone())
+            });
+            (resource, st.secs, user)
+        })
+        .collect()
+}
+
+fn report_marks(a: &AppMetrics) -> String {
+    let mut out = String::new();
+    match a.cores_full() {
+        0 => {}
+        1 => out.push_str(" · 1 core full"),
+        n => out.push_str(&format!(" · {n} cores full")),
+    }
+    if a.cores_full() > 0 {
+        out.push_str(&format!(" for {}", fmt_duration(a.core_full_secs)));
+    }
+    if a.ram_growth_bytes > 0 {
+        out.push_str(&format!(
+            " · memory growing (+{} in {})",
+            fmt_bytes(a.ram_growth_bytes),
+            fmt_duration(a.ram_growth_secs)
+        ));
+    }
+    if a.always_active() {
+        out.push_str(" · always active");
     }
     out
 }
@@ -1442,8 +1659,7 @@ mod tests {
             },
             cpu_ticks: ticks,
             rss_bytes: rss,
-            wakeups: ticks * 2,
-            wakeups_all_threads: false,
+            wakeups: Some(ticks * 2),
             io: Some((0, 0)),
             drm: Some(drm_with(DrmClient::default())),
             fd_count: None,
@@ -1475,6 +1691,7 @@ mod tests {
             boottime_secs: boottime,
             cpu_total_ticks: total_ticks,
             cpu_cores: 4,
+            strain: None,
             plasma_pid,
             battery: BatteryReading::default(),
             live_keys,
@@ -1494,6 +1711,7 @@ mod tests {
             end_ts: 1000,
             until_ts: 0,
             has_battery: false,
+            cpu_threads: 0,
             session_focused: std::collections::BTreeSet::new(),
             session_ignored: std::collections::BTreeSet::new(),
             segments: vec![Segment::new(0, 1000, "start")],
@@ -1591,6 +1809,7 @@ mod tests {
                 boottime_secs: bt,
                 cpu_total_ticks: tot,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: Some(500),
                 battery: BatteryReading::default(),
                 live_keys: HashSet::new(),
@@ -1665,6 +1884,7 @@ mod tests {
                 boottime_secs: 101.0,
                 cpu_total_ticks: 10_400,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: Some(1),
                 battery: BatteryReading::default(),
                 live_keys,
@@ -1728,6 +1948,7 @@ mod tests {
                 boottime_secs: 50.0,
                 cpu_total_ticks: 1000,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading::default(),
                 live_keys: procs1.keys().copied().collect(),
@@ -1779,6 +2000,7 @@ mod tests {
                 boottime_secs: 52.0,
                 cpu_total_ticks: 1800,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading::default(),
                 live_keys: procs2.keys().copied().collect(),
@@ -1824,6 +2046,7 @@ mod tests {
                 boottime_secs: 10.0,
                 cpu_total_ticks: 1000,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading::default(),
                 live_keys: procs1.keys().copied().collect(),
@@ -1847,6 +2070,7 @@ mod tests {
                 boottime_secs: 11.0,
                 cpu_total_ticks: 1400,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading::default(),
                 live_keys: live2,
@@ -1873,6 +2097,7 @@ mod tests {
                 boottime_secs: 12.0,
                 cpu_total_ticks: 1800,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading::default(),
                 live_keys: procs3.keys().copied().collect(),
@@ -1924,6 +2149,7 @@ mod tests {
                 boottime_secs: bt,
                 cpu_total_ticks: tot,
                 cpu_cores: 4,
+                strain: None,
                 plasma_pid: None,
                 battery: BatteryReading {
                     present: true,
@@ -2069,6 +2295,7 @@ mod tests {
             end_ts: 4600,
             until_ts: 0,
             has_battery: true,
+            cpu_threads: 0,
             session_focused: std::collections::BTreeSet::new(),
             session_ignored: std::collections::BTreeSet::new(),
             segments: vec![Segment::new(0, 1000, "start")],

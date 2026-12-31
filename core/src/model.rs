@@ -122,7 +122,7 @@ pub struct AppMetrics {
     /// Shared graphics memory (GTT / system-backed DRM buffers, used on iGPUs).
     pub gtt_last_bytes: u64,
     pub gtt_peak_bytes: u64,
-    /// Context switches (main thread normally; all threads when focused) and disk I/O.
+    /// Context switches of all threads, and disk I/O.
     pub wakeups_total: u64,
     pub io_read_bytes: u64,
     pub io_write_bytes: u64,
@@ -137,6 +137,31 @@ pub struct AppMetrics {
     pub child_names: Vec<String>,
     pub top_threads: Vec<ThreadStat>,
     pub spike_count: u32,
+    /// Time in which the app used the processor at least a little (`BUSY_SHARE` of a core).
+    pub busy_secs: f64,
+    /// Time with a thread that filled a whole core, the same multiplied by the number of such
+    /// threads, and the longest such time without a break.
+    pub core_full_secs: f64,
+    pub core_full_thread_secs: f64,
+    pub core_full_longest_secs: f64,
+    /// Memory growth still going on at the end, and how long it has gone on. 0 when there is none.
+    pub ram_growth_bytes: u64,
+    pub ram_growth_secs: f64,
+}
+
+/// Using less than this share of one core counts as resting.
+pub const BUSY_SHARE: f64 = 0.01;
+/// An app is called always active when it is seen for this long and either rests less than a
+/// tenth of the time or wakes the processor this many times a second.
+const ALWAYS_ACTIVE_MIN_SECS: f64 = 60.0;
+const ALWAYS_ACTIVE_BUSY: f64 = 0.9;
+const ALWAYS_ACTIVE_WAKEUPS: f64 = 250.0;
+/// A shorter time with a full core is normal when something starts or opens.
+const CORE_FULL_MIN_SECS: f64 = 10.0;
+
+/// Rough energy use, in seconds of one core. A wake-up costs about 30 µs of one.
+pub fn energy_weight(cpu_secs: f64, gpu_secs: f64, wakeups: u64) -> f64 {
+    cpu_secs + gpu_secs * 1.6 + wakeups as f64 * 0.000_03
 }
 
 impl AppMetrics {
@@ -178,6 +203,12 @@ impl AppMetrics {
             child_names: Vec::new(),
             top_threads: Vec::new(),
             spike_count: 0,
+            busy_secs: 0.0,
+            core_full_secs: 0.0,
+            core_full_thread_secs: 0.0,
+            core_full_longest_secs: 0.0,
+            ram_growth_bytes: 0,
+            ram_growth_secs: 0.0,
         }
     }
 
@@ -211,10 +242,21 @@ impl AppMetrics {
         }
     }
 
-    /// Relative energy-weight score used to estimate battery share on laptops.
-    #[allow(dead_code)]
-    pub fn energy_weight(&self) -> f64 {
-        self.cpu_secs * 1.0 + self.gpu_secs * 1.6 + (self.wakeups_total as f64) * 0.00015
+    /// Hardly ever lets the processor rest, which matters most on battery.
+    pub fn always_active(&self) -> bool {
+        self.present_secs >= ALWAYS_ACTIVE_MIN_SECS
+            && (self.busy_secs >= self.present_secs * ALWAYS_ACTIVE_BUSY
+                || self.wakeups_per_sec() >= ALWAYS_ACTIVE_WAKEUPS)
+    }
+
+    /// How many cores were full at once on average while any was. 0 if none was for long enough.
+    pub fn cores_full(&self) -> u32 {
+        if self.core_full_longest_secs < CORE_FULL_MIN_SECS {
+            return 0;
+        }
+        (self.core_full_thread_secs / self.core_full_secs.max(0.1))
+            .round()
+            .max(1.0) as u32
     }
 
     pub fn merge_from(&mut self, other: &AppMetrics) {
@@ -270,6 +312,14 @@ impl AppMetrics {
             self.top_threads = other.top_threads.clone();
         }
         self.spike_count += other.spike_count;
+        self.busy_secs += other.busy_secs;
+        self.core_full_secs += other.core_full_secs;
+        self.core_full_thread_secs += other.core_full_thread_secs;
+        self.core_full_longest_secs = self
+            .core_full_longest_secs
+            .max(other.core_full_longest_secs);
+        self.ram_growth_bytes = other.ram_growth_bytes;
+        self.ram_growth_secs = other.ram_growth_secs;
     }
 
     pub fn to_json(&self, session_active_secs: f64, battery_share_pct: Option<f64>) -> Value {
@@ -390,6 +440,23 @@ impl AppMetrics {
             Value::Arr(self.top_threads.iter().map(ThreadStat::to_json).collect()),
         );
         map.insert("spike_count".into(), Value::Num(self.spike_count as f64));
+        for (key, v) in [
+            ("busy_secs", self.busy_secs),
+            ("core_full_secs", self.core_full_secs),
+            ("core_full_thread_secs", self.core_full_thread_secs),
+            ("core_full_longest_secs", self.core_full_longest_secs),
+            ("ram_growth_bytes", self.ram_growth_bytes as f64),
+            ("ram_growth_secs", self.ram_growth_secs),
+            ("cores_full", f64::from(self.cores_full())),
+            (
+                "energy_weight",
+                energy_weight(self.cpu_secs, self.gpu_secs, self.wakeups_total),
+            ),
+        ] {
+            map.insert(key.into(), Value::Num(round2(v)));
+        }
+        map.insert("always_active".into(), Value::Bool(self.always_active()));
+        map.insert("wakeups_all_threads".into(), Value::Bool(true));
         if let Some(share) = battery_share_pct {
             map.insert("battery_impact_pct".into(), Value::Num(round1(share)));
         }
@@ -427,6 +494,7 @@ impl AppMetrics {
             .and_then(Value::as_arr)
             .map(|a| a.iter().filter_map(ThreadStat::from_json).collect())
             .unwrap_or_default();
+        let num = |key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
         Some(Self {
             id,
             name,
@@ -476,7 +544,7 @@ impl AppMetrics {
                 .unwrap_or(0),
             gtt_last_bytes: v.get("gtt_last_bytes").and_then(Value::as_u64).unwrap_or(0),
             gtt_peak_bytes: v.get("gtt_peak_bytes").and_then(Value::as_u64).unwrap_or(0),
-            wakeups_total: v.get("wakeups_total").and_then(Value::as_u64).unwrap_or(0),
+            wakeups_total: all_threads(v, "wakeups_total") as u64,
             io_read_bytes: v.get("io_read_bytes").and_then(Value::as_u64).unwrap_or(0),
             io_write_bytes: v.get("io_write_bytes").and_then(Value::as_u64).unwrap_or(0),
             on_battery_energy_weight: v
@@ -491,9 +559,109 @@ impl AppMetrics {
             child_names,
             top_threads,
             spike_count: v.get("spike_count").and_then(Value::as_u64).unwrap_or(0) as u32,
+            busy_secs: num("busy_secs"),
+            core_full_secs: num("core_full_secs"),
+            core_full_thread_secs: num("core_full_thread_secs"),
+            core_full_longest_secs: num("core_full_longest_secs"),
+            ram_growth_bytes: num("ram_growth_bytes") as u64,
+            ram_growth_secs: num("ram_growth_secs"),
         })
     }
 }
+
+/// A number of wake-ups. The first versions counted only the main thread of each process, which
+/// can't be compared with all threads, so those are left out.
+fn all_threads(v: &Value, key: &str) -> f64 {
+    match v.get("wakeups_all_threads").and_then(Value::as_bool) {
+        Some(true) => v.get(key).and_then(Value::as_f64).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// What the whole computer can run short of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Resource {
+    Memory,
+    Disk,
+    GraphicsMemory,
+}
+
+impl Resource {
+    pub const ALL: [Self; 3] = [Self::Memory, Self::Disk, Self::GraphicsMemory];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::GraphicsMemory => "graphics_memory",
+        }
+    }
+}
+
+/// Time in which the computer was short of something, and who used it then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shortage {
+    pub secs: f64,
+    /// Still going on at the latest reading.
+    pub now: bool,
+    /// Use during the shortage by app id, for finding the largest.
+    pub used_by: BTreeMap<String, f64>,
+}
+
+impl Shortage {
+    /// The shortage has lasted long enough to be worth telling.
+    pub fn is_notable(&self, recording: bool) -> bool {
+        self.secs >= 30.0 || (recording && self.now && self.secs >= 5.0)
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        self.secs += other.secs;
+        self.now = other.now;
+        for (id, n) in &other.used_by {
+            *self.used_by.entry(id.clone()).or_default() += n;
+        }
+    }
+
+    /// App ids, the largest user first.
+    pub fn users(&self) -> Vec<&String> {
+        let mut ids: Vec<_> = self.used_by.iter().filter(|(_, n)| **n > 0.0).collect();
+        ids.sort_by(|a, b| b.1.total_cmp(a.1));
+        ids.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn to_json(&self) -> Value {
+        let top = self.users().into_iter().take(10);
+        obj([
+            ("secs", Value::Num(round1(self.secs))),
+            ("now", Value::Bool(self.now)),
+            (
+                "used_by",
+                Value::Obj(
+                    top.map(|id| (id.clone(), Value::Num(self.used_by[id].round())))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            secs: v.get("secs").and_then(Value::as_f64).unwrap_or(0.0),
+            now: v.get("now").and_then(Value::as_bool).unwrap_or(false),
+            used_by: v
+                .get("used_by")
+                .and_then(Value::as_obj)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(id, n)| Some((id.clone(), n.as_f64()?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+pub type Shortages = BTreeMap<Resource, Shortage>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpikeEvent {
@@ -699,6 +867,7 @@ pub struct Segment {
     pub spikes: Vec<SpikeEvent>,
     /// What the latest Clear removed, for Undo. Gone when the session ends.
     pub cleared: Option<ClearedSpikes>,
+    pub shortages: Shortages,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -749,6 +918,7 @@ impl Segment {
             apps: BTreeMap::new(),
             spikes: Vec::new(),
             cleared: None,
+            shortages: Shortages::new(),
         }
     }
 
@@ -776,6 +946,15 @@ impl Segment {
                 self.cleared
                     .as_ref()
                     .map_or(Value::Null, ClearedSpikes::to_json),
+            ),
+            (
+                "shortages",
+                Value::Obj(
+                    self.shortages
+                        .iter()
+                        .map(|(r, st)| (r.as_str().to_string(), st.to_json()))
+                        .collect(),
+                ),
             ),
         ])
     }
@@ -811,6 +990,13 @@ impl Segment {
             apps,
             spikes,
             cleared: v.get("cleared").and_then(ClearedSpikes::from_json),
+            shortages: Resource::ALL
+                .into_iter()
+                .filter_map(|r| {
+                    let st = v.get("shortages")?.get(r.as_str())?;
+                    Some((r, Shortage::from_json(st)))
+                })
+                .collect(),
         })
     }
 }
@@ -827,6 +1013,8 @@ pub struct Session {
     pub end_ts: u64,
     pub until_ts: u64, // 0 = open-ended
     pub has_battery: bool,
+    /// Logical cores of the processor. 0 when unknown (sessions of the first versions).
+    pub cpu_threads: u32,
     /// Session-only Focus/Ignore rules (never persist into future sessions).
     pub session_focused: BTreeSet<String>,
     pub session_ignored: BTreeSet<String>,
@@ -933,6 +1121,27 @@ impl Session {
         out
     }
 
+    /// Shortages of the given parts together, or of all parts.
+    pub fn merged_shortages(&self, indices: &[usize]) -> Shortages {
+        let mut out = Shortages::new();
+        for (i, seg) in self.segments.iter().enumerate() {
+            if !indices.is_empty() && !indices.contains(&i) {
+                continue;
+            }
+            for r in Resource::ALL {
+                match seg.shortages.get(&r) {
+                    Some(st) => out.entry(r).or_default().merge_from(st),
+                    None => {
+                        if let Some(st) = out.get_mut(&r) {
+                            st.now = false;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn all_spikes(&self) -> Vec<SpikeEvent> {
         let mut out = Vec::new();
         for seg in &self.segments {
@@ -981,6 +1190,7 @@ impl Session {
             ("end_ts", Value::Num(self.end_ts as f64)),
             ("until_ts", Value::Num(self.until_ts as f64)),
             ("has_battery", Value::Bool(self.has_battery)),
+            ("cpu_threads", Value::Num(f64::from(self.cpu_threads))),
             (
                 "session_focused",
                 Value::Arr(
@@ -1050,6 +1260,7 @@ impl Session {
                 .get("has_battery")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            cpu_threads: v.get("cpu_threads").and_then(Value::as_u64).unwrap_or(0) as u32,
             session_focused: set_of("session_focused"),
             session_ignored: set_of("session_ignored"),
             segments,
@@ -1414,6 +1625,7 @@ impl TrendPoint {
             ("gpu_avg_pct", Value::Num(round2(self.gpu_avg_pct))),
             ("ram_peak_bytes", Value::Num(self.ram_peak_bytes as f64)),
             ("wakeups_per_sec", Value::Num(round2(self.wakeups_per_sec))),
+            ("wakeups_all_threads", Value::Bool(true)),
             ("spikes", Value::Num(self.spikes as f64)),
             (
                 "battery_avg_watts",
@@ -1450,10 +1662,7 @@ impl TrendPoint {
                 .unwrap_or(0.0),
             gpu_avg_pct: v.get("gpu_avg_pct").and_then(Value::as_f64).unwrap_or(0.0),
             ram_peak_bytes: v.get("ram_peak_bytes").and_then(Value::as_u64).unwrap_or(0),
-            wakeups_per_sec: v
-                .get("wakeups_per_sec")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
+            wakeups_per_sec: all_threads(v, "wakeups_per_sec"),
             spikes: v.get("spikes").and_then(Value::as_u64).unwrap_or(0) as u32,
             battery_avg_watts: v.get("battery_avg_watts").and_then(Value::as_f64),
         })
