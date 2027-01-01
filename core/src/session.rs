@@ -342,6 +342,35 @@ impl SessionEngine {
         self.prev_strain = None;
     }
 
+    /// Wake-ups and disk use since each process was last asked, added when the recording ends.
+    /// Nothing else is taken from this reading: it comes so soon after the previous one that its
+    /// percentages would be noise.
+    pub fn add_late_counts(&mut self, snap: &SystemSnapshot) {
+        let Some(seg) = self.session.segments.last_mut() else {
+            return;
+        };
+        for (key, cur) in &snap.procs {
+            let (Some(prev), Some(app)) =
+                (self.prev_procs.get_mut(key), seg.apps.get_mut(&cur.app.id))
+            else {
+                continue;
+            };
+            if let (Some(n), Some(before)) = (cur.wakeups, prev.wakeups) {
+                prev.wakeups = cur.wakeups;
+                let wakeups = n.saturating_sub(before);
+                app.wakeups_total += wakeups;
+                if snap.battery.discharging {
+                    app.on_battery_energy_weight += energy_weight(0.0, 0.0, wakeups);
+                }
+            }
+            if let (Some((r, w)), Some((pr, pw))) = (cur.io, prev.io) {
+                app.io_read_bytes += r.saturating_sub(pr);
+                app.io_write_bytes += w.saturating_sub(pw);
+                prev.io = cur.io;
+            }
+        }
+    }
+
     /// Feed a new snapshot into the active segment.
     /// `is_full_scan` indicates whether `snap.procs` includes all processes (false during focused-only ticks).
     pub fn ingest(

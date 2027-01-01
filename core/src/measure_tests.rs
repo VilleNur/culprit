@@ -53,6 +53,7 @@ impl Machine {
         let mut reader =
             SensorReader::new(root, OpenDeckCatalog::default(), DesktopCatalog::default());
         reader.clock_ticks_per_sec = 100.0;
+        reader.page_bytes = 4096;
         Self {
             dir,
             now: 1000.0,
@@ -71,19 +72,18 @@ impl Machine {
     /// `cpu` in seconds, `started` in seconds after boot, memory in MiB.
     fn process(&self, pid: u32, name: &str, started: f64, cpu: f64, rss: u64, pss: u64) {
         let (start, ticks) = ((started * 100.0) as u64, (cpu * 100.0) as u64);
-        let stat =
-            format!("{pid} ({name}) S 1 0 0 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 0");
+        let pages = rss * 256;
+        let stat = format!(
+            "{pid} ({name}) S 1 0 0 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 0 {pages}"
+        );
         self.write(pid, "stat", stat);
-        self.write(pid, "status", format!("VmRSS: {} kB\n", rss * 1024));
         self.write(pid, "smaps_rollup", format!("Pss: {} kB\n", pss * 1024));
     }
 
     fn switches(&self, pid: u32, main: u64, other: u64) {
-        self.write(
-            pid,
-            "status",
-            format!("VmRSS: 2048 kB\nvoluntary_ctxt_switches: {main}\n"),
-        );
+        let path = self.dir.join(format!("proc/{pid}/stat"));
+        let stat = fs::read_to_string(&path).unwrap();
+        fs::write(path, stat.replace(" 20 0 1 0 ", " 20 0 2 0 ")).unwrap();
         for (tid, n) in [(pid, main), (pid + 1, other)] {
             self.write(
                 pid,
@@ -113,6 +113,13 @@ impl Machine {
         let snap = self.reader.snapshot(&focused, !full, true);
         self.engine
             .ingest(snap, self.now as u64, secs, full, &self.rules);
+    }
+
+    /// The last look when a recording ends.
+    fn finish(&mut self) {
+        self.reader.read_all_next = true;
+        let snap = self.reader.snapshot(&HashSet::new(), false, false);
+        self.engine.add_late_counts(&snap);
     }
 
     fn app(&self, id: &str) -> &AppMetrics {
@@ -242,7 +249,7 @@ fn focused_ticks_do_not_use_up_the_slow_readings_of_other_apps() {
     m.process(60, "other", 1.0, 0.0, 400, 40);
     m.tick(2.0, true);
     m.tick(6.0, true);
-    m.process(60, "other", 1.0, 0.0, 400, 80);
+    m.process(60, "other", 1.0, 0.0, 420, 80); // a changed size is measured within a minute
     for _ in 0..35 {
         for _ in 0..3 {
             m.tick(0.5, false);
@@ -292,13 +299,14 @@ fn unreadable_disk_counters_are_unknown_not_zero() {
         "io",
         format!("read_bytes: {}\nwrite_bytes: {}\n", 5 * gb, 7 * gb),
     );
-    m.tick(2.0, true);
+    m.tick(6.0, true);
     m.write(
         50,
         "io",
         format!("read_bytes: {}\nwrite_bytes: {}\n", 5 * gb + 10, 7 * gb),
     );
     m.tick(2.0, true);
+    m.finish();
     let app = m.app("app:db");
     assert_eq!((app.io_read_bytes, app.io_write_bytes), (10, 0));
 }
@@ -466,11 +474,13 @@ fn wake_ups_of_all_threads_are_counted_without_focus() {
         m.process(50, "deck", 1.0, 0.0, 2, 2);
         m.switches(50, i * 2, i * 600); // 1 + 300 a second, nearly no processor time
         m.process(60, "quiet", 1.0, 0.0, 2, 2);
-        // One thread: known on every tick, without the files of its threads.
+        // One thread: known without the files of its threads.
         m.write(
             60,
             "status",
-            format!("VmRSS: 2048 kB\nThreads: 1\nvoluntary_ctxt_switches: {i}\n"),
+            format!(
+                "voluntary_ctxt_switches: {i}\nnonvoluntary_ctxt_switches: 0\nlater_lines: 5\n"
+            ),
         );
         m.tick(2.0, true);
     }
@@ -478,6 +488,7 @@ fn wake_ups_of_all_threads_are_counted_without_focus() {
     let rate = deck.wakeups_per_sec();
     assert!((270.0..=301.0).contains(&rate), "{rate}");
     assert!(deck.always_active());
+    m.finish();
     let quiet = m.app("app:quiet");
     assert_eq!(quiet.wakeups_total, 39);
     assert!(!quiet.always_active());
@@ -648,4 +659,96 @@ fn sleep_loss_counts_only_between_parts_with_a_sleep_between_them() {
     assert_eq!(of(&[2, 3]), (3.0, 7.0));
     assert_eq!(of(&[3]), (0.0, 0.0));
     assert_eq!(of(&[1, 3]), (27.0, 0.0));
+}
+
+#[test]
+fn a_process_that_has_not_run_is_asked_seldom_but_nothing_is_lost() {
+    let mut m = Machine::new("idle");
+    let io = |n: u64| format!("read_bytes: {n}\nwrite_bytes: {}\n", n * 2);
+    let mut steps = Vec::new();
+    for i in 0..13u64 {
+        // The counters grow although hardly any processor time is used.
+        m.process(50, "idle", 1.0, 1.0, 2, 2);
+        m.write(
+            50,
+            "status",
+            format!("voluntary_ctxt_switches: {}\n", i * 10),
+        );
+        m.write(50, "io", io(i * 100));
+        m.process(60, "runs", 1.0, i as f64 * 0.1, 2, 2);
+        m.write(60, "io", io(i * 100));
+        m.tick(2.0, true);
+        if i == 0 {
+            continue; // the first reading is only the starting point
+        }
+        assert_eq!(m.app("app:runs").io_read_bytes, i * 100, "read every time");
+        steps.push(m.app("app:idle").io_read_bytes);
+    }
+    steps.dedup();
+    assert!(steps.len() < 5, "asked too often: {steps:?}");
+    assert!(*steps.last().unwrap() < 1200);
+
+    let before = m.app("app:idle").clone();
+    m.finish();
+    m.finish(); // counted once
+    let after = m.app("app:idle");
+    assert_eq!(after.io_read_bytes, 1200);
+    assert_eq!(after.io_write_bytes, 2400);
+    assert_eq!(after.wakeups_total, 120);
+    assert_eq!(after.present_secs, before.present_secs);
+    assert_eq!(after.samples, before.samples);
+    assert_eq!(after.cpu_secs, before.cpu_secs);
+}
+
+#[test]
+fn kernel_threads_are_only_asked_for_time_and_wake_ups() {
+    let mut m = Machine::new("kernel");
+    for i in 0..8u64 {
+        let ticks = i * 10;
+        m.write(
+            50,
+            "stat",
+            format!(
+                "50 (kworker/0:1) I 2 0 0 0 -1 {} 0 0 0 0 0 {ticks} 0 0 20 0 1 0 100 0 0",
+                0x20_8040
+            ),
+        );
+        m.write(
+            50,
+            "status",
+            format!("voluntary_ctxt_switches: {}\n", i * 50),
+        );
+        // Files that a kernel thread doesn't fill. Reading them would show up here.
+        m.write(
+            50,
+            "io",
+            format!("read_bytes: {}\nwrite_bytes: 0\n", i * 100),
+        );
+        m.gpu(50, 3, 7, i as f64);
+        m.tick(2.0, true);
+    }
+    let app = m.engine.session.segments[0].apps.values().next().unwrap();
+    assert!(close(app.cpu_secs, 0.7), "{}", app.cpu_secs);
+    assert_eq!(app.wakeups_total, 350);
+    assert_eq!((app.io_read_bytes, app.gpu_secs), (0, 0.0));
+}
+
+#[test]
+fn exact_memory_is_measured_again_when_the_plain_memory_changes() {
+    let mut m = Machine::new("steady-memory");
+    let shown = |m: &Machine, id: &str| m.app(id).ram_last_bytes / MIB;
+    for i in 0..60 {
+        // After a minute half of both is shared, but only one of them has grown.
+        let late = i >= 10;
+        m.process(50, "same", 1.0, 0.0, 200, if late { 100 } else { 200 });
+        let grown = if late { 220 } else { 200 };
+        m.process(60, "grown", 1.0, 0.0, grown, if late { 110 } else { 200 });
+        m.tick(2.0, true);
+    }
+    assert_eq!(shown(&m, "app:grown"), 110);
+    assert_eq!(shown(&m, "app:same"), 200, "not yet");
+    for _ in 0..110 {
+        m.tick(2.0, true);
+    }
+    assert_eq!(shown(&m, "app:same"), 100, "after 5 minutes at the latest");
 }

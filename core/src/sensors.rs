@@ -1,9 +1,13 @@
 //! Reads /proc and /sys telemetry with zero external dependencies and injectable SysRoot for tests.
 //!
 //! Keeping the cost low:
-//! - Reads fast VmRSS from `/proc/<pid>/status` on every tick. The exact share (PSS, `smaps_rollup`)
-//!   is slow, so each process gets it on first sight, 5 s later and then every 60 s (5 s with Focus).
-//!   In between it is scaled with VmRSS.
+//! - `/proc/<pid>/stat` is the only file read for every process on every tick. It has the processor
+//!   time, the plain memory (RSS) and the number of threads. Threads of the kernel need little else.
+//! - Wake-ups and disk use are totals, so a process that hasn't run is asked every 10 s, and once
+//!   more when the recording ends (`read_all_next`).
+//! - The exact share of memory (PSS, `smaps_rollup`) is slow, so each process gets it on first sight,
+//!   5 s later and then every 60 s (5 s with Focus, 5 min while its RSS stays within 1%). In between
+//!   it is scaled with RSS.
 //! - Remembers which open files of a process are graphics clients and reads only those. All open
 //!   files are checked on first sight, 5 s later and then every 30 s.
 //! - The timers are kept per process, so a tick that skips a process never uses up its turn.
@@ -129,12 +133,28 @@ struct CachedProcIdentity {
     comm: String,
 }
 
+/// What `stat` says about a process.
+struct ProcStat {
+    comm: String,
+    ppid: u32,
+    ticks: u64,
+    starttime: u64,
+    threads: u64,
+    rss_pages: u64,
+    /// A thread of the kernel: no memory, files or graphics of its own.
+    kernel: bool,
+}
+
 /// Seconds between slow readings of one process.
 const SETTLE_SECS: f64 = 5.0;
 const PSS_SECS: f64 = 60.0;
 const PSS_FOCUS_SECS: f64 = 5.0;
 const DRM_LOOK_SECS: f64 = 30.0;
 const WAKEUPS_SECS: f64 = 10.0;
+/// A process keeps its group, except right after its start.
+const CGROUP_SECS: f64 = 30.0;
+/// The exact memory is measured again this seldom while the plain reading stays within 1%.
+const PSS_STEADY_SECS: f64 = 300.0;
 /// A process that used this much of one core may have a thread that fills it.
 const BUSY_CORE_SHARE: f64 = 0.85;
 /// Smaller amounts are set aside for integrated graphics, and always nearly full.
@@ -171,7 +191,7 @@ impl SlowTimer {
 #[derive(Clone, Debug)]
 struct PssState {
     timer: SlowTimer,
-    /// (PSS, VmRSS) measured together, or None when the process doesn't allow reading it.
+    /// (PSS, RSS) measured together, or None when the process doesn't allow reading it.
     reading: Option<(u64, u64)>,
 }
 
@@ -190,9 +210,13 @@ pub struct SensorReader {
     pss: HashMap<ProcKey, PssState>,
     drm: HashMap<ProcKey, DrmState>,
     wakeups: HashMap<ProcKey, SlowTimer>,
+    cgroups: HashMap<ProcKey, (SlowTimer, Option<String>)>,
     /// Processor time of each process at its previous reading: (ticks, seconds since boot).
     cpu: HashMap<ProcKey, (u64, f64)>,
     pub clock_ticks_per_sec: f64,
+    pub page_bytes: u64,
+    /// The next reading gets the wake-ups and disk use of every process.
+    pub read_all_next: bool,
 }
 
 impl SensorReader {
@@ -205,12 +229,15 @@ impl SensorReader {
             pss: HashMap::new(),
             drm: HashMap::new(),
             wakeups: HashMap::new(),
+            cgroups: HashMap::new(),
             cpu: HashMap::new(),
             clock_ticks_per_sec: clk_tck(),
+            page_bytes: sysconf_or(30, 4096), // _SC_PAGESIZE
+            read_all_next: false,
         }
     }
 
-    /// Memory of a process: its exact share when known, otherwise VmRSS.
+    /// Memory of a process: its exact share when known, otherwise its plain memory.
     fn memory_bytes(
         &mut self,
         key: ProcKey,
@@ -223,8 +250,14 @@ impl SensorReader {
         if rss < 1024 * 1024 {
             return rss;
         }
-        let every = if focused { PSS_FOCUS_SECS } else { PSS_SECS };
         let old = self.pss.get(&key);
+        let steady =
+            old.is_some_and(|p| p.reading.is_none_or(|(_, at)| rss.abs_diff(at) * 100 <= at));
+        let every = match (focused, steady) {
+            (true, _) => PSS_FOCUS_SECS,
+            (_, true) => PSS_STEADY_SECS,
+            _ => PSS_SECS,
+        };
         if SlowTimer::is_due(old.map(|p| &p.timer), now, every) {
             let timer = SlowTimer::next(old.map(|p| &p.timer), now);
             let reading = read_proc_pss(&pdir.join("smaps_rollup")).map(|pss| (pss, rss));
@@ -251,25 +284,32 @@ impl SensorReader {
         usage
     }
 
-    /// Wake-ups of all threads. Free for a process with one thread, otherwise read now and then.
-    fn wakeups(
+    /// Wake-ups of all threads, and disk use. Read when one thread has run, otherwise now and then.
+    fn wakeups_and_io(
         &mut self,
         key: ProcKey,
+        st: &ProcStat,
         pdir: &Path,
-        status: &ProcStatus,
+        ran: bool,
         now: f64,
         focused: bool,
-    ) -> Option<u64> {
-        if status.threads == Some(1) {
-            return Some(status.switches);
-        }
+    ) -> (Option<u64>, Option<(u64, u64)>) {
         let old = self.wakeups.get(&key);
-        if !focused && !SlowTimer::is_due(old, now, WAKEUPS_SECS) {
-            return None;
+        let due = focused || self.read_all_next || SlowTimer::is_due(old, now, WAKEUPS_SECS);
+        if due {
+            let timer = SlowTimer::next(old, now);
+            self.wakeups.insert(key, timer);
         }
-        let timer = SlowTimer::next(old, now);
-        self.wakeups.insert(key, timer);
-        read_all_thread_switches(&pdir.join("task"))
+        let wakeups = if st.threads > 1 {
+            due.then(|| read_all_thread_switches(&pdir.join("task")))
+                .flatten()
+        } else {
+            (due || ran).then(|| read_proc_switches(&pdir.join("status")))
+        };
+        let io = (!st.kernel && (due || ran))
+            .then(|| read_proc_io(&pdir.join("io")))
+            .flatten();
+        (wakeups, io)
     }
 
     /// True when the process used nearly a whole core or more since its previous reading.
@@ -436,7 +476,7 @@ impl SensorReader {
             key: ProcKey,
             pdir: PathBuf,
             comm: String,
-            cpu_ticks: u64,
+            stat: ProcStat,
             cgroup: Option<String>,
         }
 
@@ -453,10 +493,10 @@ impl SensorReader {
                 continue;
             };
             let pdir = entry.path();
-            let Some((comm, ppid, cpu_ticks, starttime)) = read_proc_stat(&pdir.join("stat"))
-            else {
+            let Some(stat) = read_proc_stat(&pdir.join("stat")) else {
                 continue;
             };
+            let (comm, ppid, starttime) = (stat.comm.clone(), stat.ppid, stat.starttime);
             if comm == "plasmashell" {
                 plasma_pid = Some(pid);
             }
@@ -465,7 +505,13 @@ impl SensorReader {
             pid_to_ppid.insert(pid, ppid);
             pid_to_comm.insert(pid, comm.clone());
 
-            let cgroup = read_trimmed(pdir.join("cgroup"));
+            let known = self.cgroups.get(&key);
+            if SlowTimer::is_due(known.map(|k| &k.0), boottime_secs, CGROUP_SECS) {
+                let timer = SlowTimer::next(known.map(|k| &k.0), boottime_secs);
+                let cg = read_trimmed(pdir.join("cgroup"));
+                self.cgroups.insert(key, (timer, cg));
+            }
+            let cgroup = self.cgroups.get(&key).and_then(|k| k.1.clone());
             if let Some(ref cg) = cgroup
                 && is_generic_scope(cg)
             {
@@ -500,7 +546,7 @@ impl SensorReader {
                 key,
                 pdir,
                 comm,
-                cpu_ticks,
+                stat,
                 cgroup,
             });
         }
@@ -592,19 +638,27 @@ impl SensorReader {
                 continue;
             }
 
-            let status = read_proc_status(&rp.pdir.join("status"));
+            let st = &rp.stat;
+            let ran = self.cpu.get(&rp.key).is_none_or(|(t, _)| *t != st.ticks);
             let mem_bytes = self.memory_bytes(
                 rp.key,
                 &rp.pdir,
-                status.rss_bytes,
+                st.rss_pages * self.page_bytes,
                 boottime_secs,
                 is_focused,
             );
-            let wakeups = self.wakeups(rp.key, &rp.pdir, &status, boottime_secs, is_focused);
-            let busy = self.may_fill_a_core(rp.key, rp.cpu_ticks, boottime_secs);
-            let io = read_proc_io(&rp.pdir.join("io"));
-            let drm = (read_drm || is_focused)
-                .then(|| self.drm_usage(rp.key, &rp.pdir.join("fdinfo"), boottime_secs));
+            let (wakeups, io) =
+                self.wakeups_and_io(rp.key, st, &rp.pdir, ran, boottime_secs, is_focused);
+            let busy = self.may_fill_a_core(rp.key, st.ticks, boottime_secs);
+            let drm = (read_drm || is_focused).then(|| {
+                if st.kernel {
+                    return DrmUsage {
+                        full_look: true,
+                        ..Default::default()
+                    };
+                }
+                self.drm_usage(rp.key, &rp.pdir.join("fdinfo"), boottime_secs)
+            });
 
             let fd_count = if is_focused {
                 fs::read_dir(rp.pdir.join("fd"))
@@ -625,7 +679,7 @@ impl SensorReader {
                     comm: rp.comm,
                     starttime: rp.starttime,
                     app,
-                    cpu_ticks: rp.cpu_ticks,
+                    cpu_ticks: rp.stat.ticks,
                     rss_bytes: mem_bytes,
                     wakeups,
                     io,
@@ -641,6 +695,8 @@ impl SensorReader {
         self.pss.retain(|k, _| live_keys.contains(k));
         self.drm.retain(|k, _| live_keys.contains(k));
         self.wakeups.retain(|k, _| live_keys.contains(k));
+        self.read_all_next = false;
+        self.cgroups.retain(|k, _| live_keys.contains(k));
         self.cpu.retain(|k, _| live_keys.contains(k));
 
         SystemSnapshot {
@@ -656,13 +712,16 @@ impl SensorReader {
     }
 }
 
-fn clk_tck() -> f64 {
+fn sysconf_or(name: i32, default: u64) -> u64 {
     unsafe extern "C" {
-        fn sysconf(name: i32) -> i64;
+        fn sysconf(name: i32) -> std::ffi::c_long;
     }
-    const _SC_CLK_TCK: i32 = 2;
-    let v = unsafe { sysconf(_SC_CLK_TCK) };
-    if v > 0 { v as f64 } else { 100.0 }
+    let v = unsafe { sysconf(name) };
+    if v > 0 { v as u64 } else { default }
+}
+
+fn clk_tck() -> f64 {
+    sysconf_or(2, 100) as f64 // _SC_CLK_TCK
 }
 
 fn read_to_string(path: impl AsRef<Path>) -> Option<String> {
@@ -700,18 +759,32 @@ fn read_cpu_stat(path: &Path) -> (u64, u32) {
     (total, cores.max(1))
 }
 
-/// Returns (comm, ppid, utime + stime, starttime).
-fn read_proc_stat(path: &Path) -> Option<(String, u32, u64, u64)> {
-    let s = read_to_string(path)?;
-    let open = s.find('(')?;
-    let close = s.rfind(')')?;
-    let comm = s[open + 1..close].to_string();
-    let rest: Vec<&str> = s[close + 1..].split_whitespace().collect();
-    let ppid = rest.get(1)?.parse::<u32>().ok()?;
-    let utime = rest.get(11)?.parse::<u64>().ok()?;
-    let stime = rest.get(12)?.parse::<u64>().ok()?;
-    let starttime = rest.get(19)?.parse::<u64>().ok()?;
-    Some((comm, ppid, utime + stime, starttime))
+/// Reads a small file with one read. The kernel makes these files on each read.
+fn read_small(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = [0u8; 8192];
+    let n = fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+fn read_proc_stat(path: &Path) -> Option<ProcStat> {
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    let s = read_small(path)?;
+    let (open, close) = (s.find('(')?, s.rfind(')')?);
+    let mut rest = [""; 22];
+    for (slot, word) in rest.iter_mut().zip(s[close + 1..].split_ascii_whitespace()) {
+        *slot = word;
+    }
+    let num = |i: usize| rest[i].parse::<u64>().ok();
+    Some(ProcStat {
+        comm: s[open + 1..close].to_string(),
+        ppid: num(1)? as u32,
+        kernel: num(6)? & PF_KTHREAD != 0,
+        ticks: num(11)? + num(12)?,
+        threads: num(17).unwrap_or(1),
+        starttime: num(19)?,
+        rss_pages: num(21).unwrap_or(0),
+    })
 }
 
 fn is_generic_scope(cgroup: &str) -> bool {
@@ -732,38 +805,15 @@ fn read_cmdline(path: &Path) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ProcStatus {
-    rss_bytes: u64,
-    /// Context switches of the thread the file belongs to.
-    switches: u64,
-    threads: Option<u64>,
-}
-
-fn read_proc_status(path: &Path) -> ProcStatus {
-    let mut out = ProcStatus::default();
-    let Some(s) = read_to_string(path) else {
-        return out;
-    };
-    for line in s.lines() {
-        let Some((name, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let number = || {
-            rest.split_whitespace()
-                .next()
-                .and_then(|x| x.parse::<u64>().ok())
-        };
-        match name {
-            "VmRSS" => out.rss_bytes = number().unwrap_or(0) * 1024,
-            "Threads" => out.threads = number(),
-            "voluntary_ctxt_switches" | "nonvoluntary_ctxt_switches" => {
-                out.switches += number().unwrap_or(0);
-            }
-            _ => {}
-        }
-    }
-    out
+/// Context switches of the thread the `status` file belongs to. They are near its end.
+fn read_proc_switches(path: &Path) -> u64 {
+    let Some(s) = read_small(path) else { return 0 };
+    s.lines()
+        .rev()
+        .filter(|l| l.contains("ctxt_switches"))
+        .take(2)
+        .filter_map(|l| l.rsplit_once(':')?.1.trim().parse::<u64>().ok())
+        .sum()
 }
 
 /// Sum voluntary + nonvoluntary context switches across all threads of a process.
@@ -772,7 +822,7 @@ fn read_all_thread_switches(task_dir: &Path) -> Option<u64> {
     let mut total = 0u64;
     let mut any = false;
     for entry in rd.flatten() {
-        total += read_proc_status(&entry.path().join("status")).switches;
+        total += read_proc_switches(&entry.path().join("status"));
         any = true;
     }
     any.then_some(total)
@@ -791,7 +841,7 @@ fn read_proc_pss(path: &Path) -> Option<u64> {
 }
 
 fn read_proc_io(path: &Path) -> Option<(u64, u64)> {
-    let s = read_to_string(path)?;
+    let s = read_small(path)?;
     let mut r = 0u64;
     let mut w = 0u64;
     for line in s.lines() {
@@ -817,7 +867,10 @@ fn read_proc_threads(task_dir: &Path) -> Vec<(u32, String, u64)> {
         else {
             continue;
         };
-        if let Some((name, _, ticks, _)) = read_proc_stat(&entry.path().join("stat")) {
+        if let Some(ProcStat {
+            comm: name, ticks, ..
+        }) = read_proc_stat(&entry.path().join("stat"))
+        {
             out.push((tid, name, ticks));
         }
     }
@@ -1082,7 +1135,7 @@ mod tests {
         .unwrap();
         fs::write(
             proc.join("1234/stat"),
-            "1234 (notesapp) S 1 1234 1234 0 -1 4194304 100 0 0 0 40 10 0 0 20 0 1 0 5000 0 0 0\n",
+            "1234 (notesapp) S 1 1234 1234 0 -1 4194304 100 0 0 0 40 10 0 0 20 0 2 0 5000 0 0 0\n",
         )
         .unwrap();
         fs::write(

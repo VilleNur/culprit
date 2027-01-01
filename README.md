@@ -48,13 +48,13 @@
 ## Limits
 
 - **Tested systems:** a desktop PC with Arch Linux (CachyOS), KDE Plasma 6 and an AMD RX 7000 graphics card. **Not tested on a real laptop yet:** battery, sleep and Intel graphics are only tested with made-up data. Other distributions and Plasma 6 versions may work, but haven't been tested.
-- **Own cost:** about 2% of one core normally, measured with some 500 processes at the default speed. With Focus it depends on the app: about 2% for a browser with 20 processes, 8% for an app with 70.
+- **Own cost:** under 1% of one core normally, measured with some 590 processes at the default speed. With Focus it depends on the app: about 5% for one with 70 processes.
 - **Memory between exact readings:** the exact share of memory (PSS) is slow to read, so each process gets it when first seen, 5 seconds later and then once a minute (every 5 seconds with Focus). In between it is estimated.
 - **Graphics use can appear late:** an app that starts using the GPU later in its life is noticed within 30 seconds. Its use until then is counted, spread over that time.
 - **CPU % scale:** CPU percentages are of **all CPU cores combined** (`100%` = every core at 100%). On a CPU with 16 threads, one full thread is about 6%. That is why a sudden jump of a quiet app counts as a spike from 4.5%.
 - **KWin and root processes:** Culprit runs unprivileged as your own user. KWin's own GPU usage and root-owned system services' DRM `fdinfo` / disk I/O counters cannot be read without root, so those fields stay at 0 for them.
 - **GPU engine labels & integrated GPUs:** On AMD RX 7000 GPUs, hardware video decode is reported on the same engine counter as encode, so Culprit labels combined hardware video time as **video**. Integrated GPUs have no dedicated VRAM, so Culprit displays **Shared GPU mem** (GTT) instead.
-- **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). All threads are counted, every 10 seconds for apps without Focus.
+- **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). All threads are counted, for most apps every 10 seconds and once more when the recording ends.
 - **The marks are estimates.** *1 core full*: a thread used at least 90% of a core for 10 seconds or more without a break. *Always active*: rests less than a tenth of the time, or 250 wake-ups a second or more. *Memory growing*: the lowest use of each 2 minutes has risen for at least 10 minutes, by 100 MB and a tenth or more. Memory counts as nearly full with under 8% available, graphics memory with under 5% (only AMD cards tell it).
 - **Short sessions and shutdown:** A run shorter than **30 seconds** is saved only if something stood out in it, or you star or name it in History. A session ends when the computer is shut down, and doesn't go on after it. After a crash or a power cut it is saved without its last half a minute at most.
 - **English only.** This is a hobby project, not affiliated with KDE or OpenDeck.

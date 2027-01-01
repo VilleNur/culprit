@@ -3,7 +3,13 @@
 //! child reaping, and optional parent-tied sleep inhibition.
 
 use std::collections::HashSet;
+use std::ffi::{CString, c_ulong};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -32,6 +38,63 @@ fn install_signal_handlers() {
     unsafe {
         signal(SIGINT, handle_signal);
         signal(SIGTERM, handle_signal);
+    }
+}
+
+/// Lets the recorder sleep until its next check, or until a click puts a command in the `ctl/` folder.
+struct ClickWaiter(Option<File>);
+
+impl ClickWaiter {
+    /// Start watching before the first look into the folder, so no click falls in between.
+    fn new(folder: &Path) -> Self {
+        unsafe extern "C" {
+            fn inotify_init1(flags: i32) -> i32;
+            fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+        }
+        const NONBLOCK_CLOEXEC: i32 = 0o2_004_000;
+        const MOVED_TO: u32 = 0x80; // commands are written under another name and then renamed
+        let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else {
+            return Self(None);
+        };
+        // SAFETY: `path` is a valid C string, and the new descriptor belongs to `File` alone.
+        unsafe {
+            let fd = inotify_init1(NONBLOCK_CLOEXEC);
+            if fd < 0 {
+                return Self(None);
+            }
+            let file = File::from_raw_fd(fd);
+            Self((inotify_add_watch(fd, path.as_ptr(), MOVED_TO) >= 0).then_some(file))
+        }
+    }
+
+    /// Returns after `most`, or earlier after a click or a stop signal.
+    fn wait(&mut self, most: Duration) {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: i32) -> i32;
+        }
+        const POLLIN: i16 = 1;
+        // Without the watch, look for commands five times a second.
+        let Some(file) = &mut self.0 else {
+            thread::sleep(most.min(Duration::from_millis(200)));
+            return;
+        };
+        let mut watched = PollFd {
+            fd: file.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(most.as_millis() + 1).unwrap_or(i32::MAX);
+        // SAFETY: one valid entry, which outlives the call.
+        let ready = unsafe { poll(&raw mut watched, 1, ms) };
+        if ready > 0 && (watched.revents & POLLIN == 0 || file.read(&mut [0u8; 4096]).is_err()) {
+            self.0 = None; // broken: don't spin
+        }
     }
 }
 
@@ -174,6 +237,7 @@ pub fn run_collector(
 
     finish_cut_off_locked(store);
 
+    let mut clicks = ClickWaiter::new(&store.ctl_dir());
     // Clear any stale control commands left over from an earlier run.
     let _ = store.drain_controls();
 
@@ -310,7 +374,11 @@ pub fn run_collector(
         let elapsed = last_tick.elapsed();
         if elapsed < Duration::from_millis(tick_ms) {
             let rem = Duration::from_millis(tick_ms) - elapsed;
-            thread::sleep(rem.min(Duration::from_millis(200)));
+            let until_end = match engine.session.until_ts {
+                0 => rem,
+                end => Duration::from_secs(end.saturating_sub(now_ts)),
+            };
+            clicks.wait(rem.min(until_end));
             continue;
         }
 
@@ -364,6 +432,8 @@ pub fn run_collector(
     }
 
     // Finalize cleanly.
+    reader.read_all_next = true;
+    engine.add_late_counts(&reader.snapshot(&HashSet::new(), false, false));
     let end_ts = now_unix();
     engine.flush_all_pending_spikes(rules.spike_min_secs);
     engine.session.forget_cleared();
@@ -418,6 +488,47 @@ mod tests {
         assert_eq!(store.load_active().unwrap().state, "recording");
         assert_eq!(store.count_history(), 0);
         drop(lock);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sleeps_until_a_click_or_the_next_check() {
+        let (store, dir) = tmp_store("clicks");
+        let mut clicks = ClickWaiter::new(&store.ctl_dir());
+        assert!(clicks.0.is_some());
+        let long = Duration::from_secs(20);
+
+        // Nothing happens: the whole time passes.
+        let t = Instant::now();
+        clicks.wait(Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(60));
+
+        // A click just before the wait isn't missed.
+        let t = Instant::now();
+        store.send_control("one", None).unwrap();
+        clicks.wait(long);
+        assert_eq!(store.drain_controls().len(), 1);
+
+        // A click during the wait ends it.
+        let other = store.clone();
+        let click = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            other.send_control("two", None).unwrap();
+        });
+        clicks.wait(long);
+        click.join().unwrap();
+        assert_eq!(store.drain_controls().len(), 1);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+        // Old clicks don't end the next wait.
+        let t = Instant::now();
+        clicks.wait(Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(60));
+
+        // Without the watch it still looks a few times a second.
+        let t = Instant::now();
+        ClickWaiter(None).wait(long);
+        assert!(t.elapsed() < Duration::from_secs(5));
         let _ = fs::remove_dir_all(dir);
     }
 
