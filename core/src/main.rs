@@ -26,9 +26,26 @@ use storage::{Store, now_unix};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_none_or(|cmd| cmd != "collect") {
+        end_quietly_on_closed_pipe();
+    }
     if let Err(e) = dispatch(&args) {
         eprintln!("culprit: {e}");
         std::process::exit(1);
+    }
+}
+
+/// `culprit history list | head` closes the pipe early. Rust would make that an error message, other
+/// programs just end. Not for the recorder, which has to go on whatever happens to its output.
+fn end_quietly_on_closed_pipe() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: sets the default action, before any other thread exists.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
     }
 }
 

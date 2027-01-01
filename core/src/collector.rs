@@ -31,13 +31,14 @@ extern "C" fn handle_signal(_sig: i32) {
 
 fn install_signal_handlers() {
     unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn signal(sig: i32, handler: usize) -> usize;
     }
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
+    let handler = handle_signal as extern "C" fn(i32) as usize;
     unsafe {
-        signal(SIGINT, handle_signal);
-        signal(SIGTERM, handle_signal);
+        signal(SIGINT, handler);
+        signal(SIGTERM, handler);
     }
 }
 

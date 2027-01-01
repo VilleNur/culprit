@@ -66,6 +66,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | In a comparison, an app that wasn't running shows "–" and comes after the others | It showed a green "-100%", as if it had got better |
 | *Export* in an opened session, *Import* in History (`transfer.rs`) | For comparing two computers. A sixth button on every History row left too little room for the text. An imported session arrives starred, is marked *imported*, gets `-imported` after its ID and never goes into trends or the counts for *new* |
 | No green or red between different computers, and a note about percentages | The same work is another percentage on another processor |
+| An app is named for disk waits only from 1 MB/s during them, and a wait without a name doesn't make a session important | A session blamed Upkeep for 42 s of waiting with 2 MB, the most of very little. The limit is an estimate |
 | No sorting by CPU time | It gave the same order as CPU %: both are divided by the same session time. The number 1 in saved settings now means CPU |
 | No setting for checking only focused apps (`focus_only`) | It saved little and hid the real culprit. Between the full scans only focused apps are checked anyway |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |

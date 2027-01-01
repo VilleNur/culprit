@@ -1583,7 +1583,8 @@ pub fn format_report_with_redactions(
     out
 }
 
-/// Shortages worth telling: what, for how long, and the name of the largest user that isn't ignored.
+/// Shortages worth telling: what, for how long, and the name of the largest user that isn't ignored
+/// (None when nothing used it enough to be the reason).
 pub fn told_shortages(
     session: &Session,
     parts: &[usize],
@@ -1596,7 +1597,8 @@ pub fn told_shortages(
         .into_iter()
         .filter(|(_, st)| st.is_notable(recording))
         .map(|(resource, st)| {
-            let user = st.users().into_iter().find_map(|id| {
+            let real = |id: &&String| st.is_real_user(resource, id);
+            let user = st.users().into_iter().filter(real).find_map(|id| {
                 let a = apps.get(id)?;
                 let hidden = rules.ignored.contains(id)
                     || (a.kind == AppKind::System && rules.ignored.contains("group:system"));

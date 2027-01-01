@@ -582,7 +582,7 @@ fn shortages_name_the_app_that_uses_the_most() {
             fs::write(m.dir.join("proc/pressure/io"), text).unwrap();
             m.process(50, "large", 1.0, 0.0, 900, 900);
             m.process(60, "copier", 1.0, 0.0, 20, 20);
-            let done = m.now as u64 * 1_000_000;
+            let done = m.now as u64 * 5_000_000;
             m.write(60, "io", format!("read_bytes: {done}\nwrite_bytes: 0\n"));
             m.tick(2.0, true);
         }

@@ -37,6 +37,8 @@ pub fn finding(session: &Session, rules: &Rules) -> Option<String> {
     let all: Vec<usize> = (0..session.segments.len()).collect();
     let (what, secs, user) = told_shortages(session, &all, &apps, &rules)
         .into_iter()
+        // Short waits for the disk are common. Without an app to look at they tell nothing.
+        .filter(|(what, _, user)| *what != Resource::Disk || user.is_some())
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
     let text = match what {
         Resource::Memory => "Memory nearly full",
@@ -131,16 +133,21 @@ mod tests {
             of(r#","ram_growth_bytes":524288000,"ram_growth_secs":600"#).unwrap(),
             "Game: memory grew by 500 MB"
         );
+        let short_of = |what: &str, bytes: u64| {
+            let rest = format!(
+                r#","shortages":{{"{what}":{{"secs":45,"now":false,"used_by":{{"app:game":{bytes}}}}}}}"#
+            );
+            finding(&session("", &rest), &rules)
+        };
         assert_eq!(
-            finding(
-                &session(
-                    "",
-                    r#","shortages":{"disk":{"secs":45,"now":false,"used_by":{"app:game":9}}}"#
-                ),
-                &rules
-            )
-            .unwrap(),
+            short_of("disk", 50 << 20).unwrap(),
             "Programs waited for the disk for 45 s (Game)"
+        );
+        // The largest user of next to nothing isn't the reason.
+        assert_eq!(short_of("disk", 2 << 20), None);
+        assert_eq!(
+            short_of("memory", 9).unwrap(),
+            "Memory nearly full for 45 s (Game)"
         );
         let brief = r#","shortages":{"disk":{"secs":2,"now":false,"used_by":{"app:game":9}}}"#;
         assert_eq!(finding(&session("", brief), &rules), None);

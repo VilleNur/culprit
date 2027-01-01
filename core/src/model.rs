@@ -643,6 +643,14 @@ impl Shortage {
         }
     }
 
+    /// Used enough to have caused it. Something always uses the memory, but the largest user of the
+    /// disk may have read next to nothing while the programs waited for something else.
+    pub fn is_real_user(&self, resource: Resource, id: &str) -> bool {
+        const DISK_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
+        resource != Resource::Disk
+            || self.used_by.get(id).copied().unwrap_or(0.0) >= self.secs * DISK_BYTES_PER_SEC
+    }
+
     /// App ids, the largest user first.
     pub fn users(&self) -> Vec<&String> {
         let mut ids: Vec<_> = self.used_by.iter().filter(|(_, n)| **n > 0.0).collect();
