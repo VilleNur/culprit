@@ -74,6 +74,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | The two menus above the app list have sizes of their own | Plasma's menu creates its background while working out its size, and logged a binding loop each time the pop-up was made |
 | Names are plain text everywhere, and an imported file loses its `<` | Qt shows a text with tags as formatted text, so a name could have fetched a picture from the web |
 | No setting for checking only focused apps (`focus_only`) | It saved little and hid the real culprit. Between the full scans only focused apps are checked anyway |
+| The icon is an empty magnifying glass unless it is recording (2027-01-01) | It stayed orange and red after a recording with spikes was stopped, and looked as if it was running or something was wrong now. The spikes are still in the pop-up |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
 | Report redaction of `$USER`, hostname, and `$HOME` | Strips obvious local identifiers from copied reports while clearly asking users to review app names and labels before sharing |
 

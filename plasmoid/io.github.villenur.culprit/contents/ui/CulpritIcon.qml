@@ -1,7 +1,7 @@
 import QtQuick
 import org.kde.kirigami as K
 
-// Custom Breeze-matched panel icon: a magnifying glass inspecting a resource spike pulse.
+// Panel icon in the style of Breeze: a magnifying glass. It is empty and plain unless Culprit is recording, when it shows a pulse.
 Item {
     id: icon
     property bool recording: false
@@ -9,20 +9,15 @@ Item {
     property bool showSpikeTint: true
     property bool showRecDot: true
 
+    readonly property bool tinted: recording && spiked && showSpikeTint
     readonly property color frameColor: {
-        if (spiked && showSpikeTint) return K.Theme.neutralTextColor
+        if (tinted) return K.Theme.neutralTextColor
         if (recording) return K.Theme.highlightColor
         return K.Theme.textColor
     }
-    readonly property color waveColor: {
-        if (spiked && showSpikeTint) return K.Theme.negativeTextColor
-        if (recording) return K.Theme.positiveTextColor
-        return Qt.alpha(K.Theme.textColor, 0.72)
-    }
+    readonly property color waveColor: tinted ? K.Theme.negativeTextColor : K.Theme.positiveTextColor
 
     onRecordingChanged: canvas.requestPaint()
-    onSpikedChanged: canvas.requestPaint()
-    onShowSpikeTintChanged: canvas.requestPaint()
     onFrameColorChanged: canvas.requestPaint()
     onWaveColorChanged: canvas.requestPaint()
     onWidthChanged: canvas.requestPaint()
@@ -42,7 +37,7 @@ Item {
             ctx.lineCap = "round"
             ctx.lineJoin = "round"
 
-            if (icon.recording || (icon.spiked && icon.showSpikeTint)) {
+            if (icon.recording) {
                 ctx.beginPath()
                 ctx.arc(10.5, 10.5, 7.2, 0, Math.PI * 2)
                 ctx.fillStyle = Qt.alpha(icon.frameColor, 0.14)
@@ -62,22 +57,14 @@ Item {
             ctx.lineWidth = 1.9
             ctx.stroke()
 
+            if (!icon.recording) return
             ctx.beginPath()
-            if (icon.spiked || icon.recording) {
-                ctx.moveTo(5.6, 11.2)
-                ctx.lineTo(7.9, 11.2)
-                ctx.lineTo(9.4, 6.0)
-                ctx.lineTo(11.6, 14.6)
-                ctx.lineTo(13.1, 9.6)
-                ctx.lineTo(15.4, 11.2)
-            } else {
-                ctx.moveTo(5.8, 11.0)
-                ctx.lineTo(8.3, 11.0)
-                ctx.lineTo(9.8, 8.2)
-                ctx.lineTo(11.4, 12.8)
-                ctx.lineTo(12.8, 10.3)
-                ctx.lineTo(15.2, 11.0)
-            }
+            ctx.moveTo(5.6, 11.2)
+            ctx.lineTo(7.9, 11.2)
+            ctx.lineTo(9.4, 6.0)
+            ctx.lineTo(11.6, 14.6)
+            ctx.lineTo(13.1, 9.6)
+            ctx.lineTo(15.4, 11.2)
             ctx.strokeStyle = icon.waveColor
             ctx.lineWidth = 1.7
             ctx.stroke()

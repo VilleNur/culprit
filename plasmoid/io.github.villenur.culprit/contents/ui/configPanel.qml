@@ -18,7 +18,7 @@ KCM.SimpleKCM {
         }
         C.CheckBox {
             id: opt_showSpikeTint
-            text: "Orange icon when a spike was caught"
+            text: "Orange icon after a spike, while recording"
         }
         C.CheckBox {
             id: opt_showTimeInPanel

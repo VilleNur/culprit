@@ -27,6 +27,29 @@ TestCase {
         }
     }
 
+    Culprit.CulpritIcon { id: idle; x: 60; y: 60; width: 48; height: 48 }
+    Culprit.CulpritIcon { id: changing; x: 120; y: 60; width: 48; height: 48 }
+
+    function test_the_icon_is_plain_unless_recording() {
+        const inside = Qt.point(21, 21)
+        wait(100)
+        const plain = grabImage(idle)
+        changing.spiked = true
+        wait(100)
+        verify(grabImage(changing).equals(plain), "spikes of a stopped recording don't show")
+        changing.recording = true
+        wait(100)
+        const caught = grabImage(changing)
+        verify(!caught.equals(plain))
+        verify(!Qt.colorEqual(caught.pixel(inside.x, inside.y), plain.pixel(inside.x, inside.y)), "the magnifying glass isn't empty")
+        changing.spiked = false
+        wait(100)
+        verify(!grabImage(changing).equals(caught), "a spike changes the colour")
+        changing.recording = false
+        wait(100)
+        verify(grabImage(changing).equals(plain), "plain again after the recording")
+    }
+
     function test_ctrl_click_is_for_good() {
         mouseClick(button)
         mouseClick(button, 20, 20, Qt.LeftButton, Qt.ControlModifier)
