@@ -15,6 +15,7 @@ PlasmoidItem {
     readonly property bool vertical: Plasmoid.formFactor === Core.Types.Vertical
 
     property bool showHistory: false
+    onShowHistoryChanged: Backend.clearActionMessage()
     property bool pinnedPopup: false
     property string expandedAppId: ""
     property string expandedSpikeAppId: ""
@@ -233,6 +234,7 @@ PlasmoidItem {
             }
         } else {
             Backend.activeViews = Math.max(0, Backend.activeViews - 1)
+            Backend.clearActionMessage()
         }
     }
 
@@ -447,6 +449,13 @@ PlasmoidItem {
                     visible: Backend.actionError.length > 0
                     type: K.MessageType.Error
                     text: Backend.actionError
+                    actions: [
+                        K.Action {
+                            icon.name: "dialog-close"
+                            tooltip: "Close"
+                            onTriggered: Backend.clearActionMessage()
+                        }
+                    ]
                 }
 
                 K.InlineMessage {
@@ -454,6 +463,13 @@ PlasmoidItem {
                     visible: Backend.actionNotice.length > 0
                     type: K.MessageType.Positive
                     text: Backend.actionNotice
+                    actions: [
+                        K.Action {
+                            icon.name: "dialog-close"
+                            tooltip: "Close"
+                            onTriggered: Backend.clearActionMessage()
+                        }
+                    ]
                 }
 
                 // Banner when viewing an older session opened from History

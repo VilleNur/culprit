@@ -141,8 +141,16 @@ QtObject {
     property bool reloadHistory: false
     property Timer actionErrorTimer: Timer {
         interval: 10000
-        onTriggered: { backend.actionError = ""; backend.actionNotice = "" }
+        onTriggered: backend.clearActionMessage()
     }
+
+    // Also when the view changes: a message about History says nothing elsewhere.
+    function clearActionMessage() {
+        actionErrorTimer.stop()
+        actionError = ""
+        actionNotice = ""
+    }
+    onViewedSessionIdChanged: clearActionMessage()
 
     function showActionError(text) {
         actionNotice = ""
