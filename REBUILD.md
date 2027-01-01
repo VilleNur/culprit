@@ -86,5 +86,5 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 2. `/usr/lib/qt6/bin/qmllint -I /usr/lib/qt6/qml plasmoid/io.github.villenur.culprit/contents/ui/*.qml`
 3. `QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input tests`, and `tests/tst_controls.qml` again with `LC_NUMERIC=fi_FI.UTF-8`
 4. `bash -n install.sh uninstall.sh docs/make-picture.sh && ./install.sh --dry-run`
-5. Live 10 s smoke test in a temporary `CULPRIT_STATE_DIR=/tmp/...` (never `~/.local/state/culprit`) for the program, 60 s for its cost (about 0.7% of a core without Focus; Focus: 5% for 74 processes). Compare a change with the old version at the same time, both cost and numbers. Name the test binary exactly `culprit`, or it won't recognise itself in the list.
+5. Live 10 s smoke test in a temporary `CULPRIT_STATE_DIR=/tmp/...` (never `~/.local/state/culprit`) for the program, 60 s for its cost (about 0.7% of a core without Focus; Focus: 2.6% for a busy browser with 21 processes, 5% for an app with 74). Compare a change with the old version at the same time, both cost and numbers. Name the test binary exactly `culprit`, or it won't recognise itself in the list.
 6. Still to do on a real laptop: a session on battery with a video playing and one sleep in the middle.

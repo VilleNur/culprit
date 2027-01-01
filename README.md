@@ -48,7 +48,7 @@
 ## Limits
 
 - **Tested systems:** a desktop PC with Arch Linux (CachyOS), KDE Plasma 6 and an AMD RX 7000 graphics card. **Not tested on a real laptop yet:** battery, sleep and Intel graphics are only tested with made-up data. Other distributions and Plasma 6 versions may work, but haven't been tested.
-- **Own cost:** under 1% of one core normally, measured with some 590 processes at the default speed. With Focus it depends on the app: about 5% for one with 70 processes.
+- **Own cost:** under 1% of one core normally, measured with some 590 processes at the default speed. With Focus it depends on the app: about 3% for a browser with 20 processes, 5% for an app with 70.
 - **Memory between exact readings:** the exact share of memory (PSS) is slow to read, so each process gets it when first seen, 5 seconds later and then once a minute (every 5 seconds with Focus). In between it is estimated.
 - **Graphics use can appear late:** an app that starts using the GPU later in its life is noticed within 30 seconds. Its use until then is counted, spread over that time.
 - **CPU % scale:** CPU percentages are of **all CPU cores combined** (`100%` = every core at 100%). On a CPU with 16 threads, one full thread is about 6%. That is why a sudden jump of a quiet app counts as a spike from 4.5%.
