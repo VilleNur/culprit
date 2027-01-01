@@ -395,9 +395,10 @@ function marks(a) {
                 + " without going down in between." });
     }
     if (a.always_active) {
-        out.push({ text: "Always active", bad: false,
+        out.push({ text: a.active_is_new ? "Always active · new" : "Always active", bad: !!a.active_is_new,
             tip: "It hardly ever lets the processor rest: " + Math.round(a.wakeups_per_sec || 0)
-                + " wake-ups a second. On a laptop this uses battery even when the numbers are small." });
+                + " wake-ups a second. On a laptop this uses battery even when the numbers are small."
+                + (a.active_is_new ? " It didn't do this in your earlier sessions on this computer." : "") });
     }
     return out;
 }

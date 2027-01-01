@@ -436,6 +436,7 @@ pub fn run_collector(
     engine.add_late_counts(&reader.snapshot(&HashSet::new(), false, false));
     let end_ts = now_unix();
     engine.flush_all_pending_spikes(rules.spike_min_secs);
+    engine.count_always_active();
     engine.session.forget_cleared();
     engine.session.state = "stopped".to_string();
     engine.session.end_ts = end_ts;

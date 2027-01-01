@@ -752,3 +752,78 @@ fn exact_memory_is_measured_again_when_the_plain_memory_changes() {
     }
     assert_eq!(shown(&m, "app:same"), 100, "after 5 minutes at the latest");
 }
+
+/// `rate` wake-ups a second for `ticks` checks. `total` goes on from the earlier ones.
+fn wake(m: &mut Machine, total: &mut u64, rate: u64, ticks: usize) {
+    for _ in 0..ticks {
+        m.process(50, "waker", 1.0, 0.0, 2, 2);
+        m.process(60, "calm", 1.0, 0.0, 2, 2);
+        *total += rate * 2;
+        m.switches(50, 0, *total);
+        m.tick(2.0, true);
+    }
+}
+
+#[test]
+fn the_always_active_mark_does_not_flicker_near_its_limit() {
+    let mut m = Machine::new("flicker");
+    let mut total = 0;
+    let active = |m: &Machine| m.app("app:waker").always_active();
+    wake(&mut m, &mut total, 230, 60);
+    assert!(!active(&m), "230 a second isn't enough to get the mark");
+    wake(&mut m, &mut total, 330, 60);
+    assert!(active(&m), "{}", m.app("app:waker").wakeups_per_sec());
+    wake(&mut m, &mut total, 150, 60);
+    let rate = m.app("app:waker").wakeups_per_sec();
+    assert!((210.0..245.0).contains(&rate), "{rate}");
+    assert!(active(&m), "but it is enough to keep it");
+
+    // Saved and read again, and as one of several parts.
+    let s = Session::from_json(&parse(&m.engine.session.to_json().to_json_string()).unwrap());
+    let apps = s.unwrap().merged_apps();
+    assert!(apps["app:waker"].always_active());
+    assert!(!apps["app:calm"].always_active());
+
+    wake(&mut m, &mut total, 0, 60);
+    assert!(!active(&m), "{}", m.app("app:waker").wakeups_per_sec());
+}
+
+#[test]
+fn an_app_that_starts_to_be_always_active_is_marked_new() {
+    let mut seen = BTreeMap::new();
+    // Sessions 1-3: calm. Session 4: always active for the first time. Session 5: known.
+    for (i, (rate, is_new)) in [
+        (5, false),
+        (5, false),
+        (5, false),
+        (400, true),
+        (400, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = Machine::new(&format!("new-{i}"));
+        m.engine = SessionEngine::new(session(), 100.0, seen);
+        wake(&mut m, &mut 0, rate, 50);
+        m.engine.count_always_active();
+        let app = m.app("app:waker");
+        assert_eq!(app.always_active(), rate > 250, "session {i}");
+        assert_eq!(app.active_is_new, is_new, "session {i}");
+        seen = m.engine.seen_apps.clone();
+    }
+    let count = |id: &str| (seen[id].active_sessions, seen[id].calm_sessions);
+    assert_eq!(count("app:waker"), (2, 3));
+    assert_eq!(count("app:calm"), (0, 5));
+
+    // With too few sessions to know what is normal, nothing is called new.
+    let mut m = Machine::new("new-first");
+    wake(&mut m, &mut 0, 400, 50);
+    assert!(m.app("app:waker").always_active());
+    assert!(!m.app("app:waker").active_is_new);
+
+    // Too short to tell: not counted.
+    let mut m = Machine::new("new-short");
+    wake(&mut m, &mut 0, 400, 10);
+    m.engine.count_always_active();
+    assert_eq!(m.engine.seen_apps["app:waker"].active_sessions, 0);
+}

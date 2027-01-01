@@ -391,4 +391,14 @@ TestCase {
         compare(Logic.comparedRows([gone, sys, both], true, 2).map(a => a.name).join(), "Sys,Both")
         compare(Logic.comparedRows(undefined, true, 2).length, 0)
     }
+
+    function test_newly_always_active_stands_out() {
+        const mark = isNew => Logic.marks({ always_active: true, active_is_new: isNew, wakeups_per_sec: 300 })[0]
+        compare(mark(false).text, "Always active")
+        compare(mark(false).bad, false)
+        compare(mark(true).text, "Always active · new")
+        compare(mark(true).bad, true)
+        verify(mark(true).tip.indexOf("earlier sessions") > 0)
+        verify(mark(false).tip.indexOf("earlier sessions") < 0)
+    }
 }

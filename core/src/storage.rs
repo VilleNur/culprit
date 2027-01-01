@@ -641,27 +641,27 @@ mod tests {
         let mut seen = BTreeMap::new();
         seen.insert(
             "app:brave".into(),
-            SeenApp {
-                name: "Brave".into(),
-                kind: crate::model::AppKind::App,
-                last_seen_ts: now - 40 * 86_400, // old, but pinned -> kept!
-            },
+            SeenApp::new(
+                "Brave".into(),
+                crate::model::AppKind::App,
+                now - 40 * 86_400,
+            ), // old, but pinned -> kept!,
         );
         seen.insert(
             "app:removed".into(),
-            SeenApp {
-                name: "Removed App".into(),
-                kind: crate::model::AppKind::App,
-                last_seen_ts: now - 40 * 86_400, // old and unruled -> pruned!
-            },
+            SeenApp::new(
+                "Removed App".into(),
+                crate::model::AppKind::App,
+                now - 40 * 86_400,
+            ), // old and unruled -> pruned!,
         );
         seen.insert(
             "app:fresh".into(),
-            SeenApp {
-                name: "Fresh App".into(),
-                kind: crate::model::AppKind::App,
-                last_seen_ts: now - 2 * 86_400, // recent -> kept!
-            },
+            SeenApp::new(
+                "Fresh App".into(),
+                crate::model::AppKind::App,
+                now - 2 * 86_400,
+            ), // recent -> kept!,
         );
         store.save_seen(&seen).unwrap();
         let mut rules = Rules::default();

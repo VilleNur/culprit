@@ -7,8 +7,9 @@ use std::fs;
 
 use crate::json::{Value, obj};
 use crate::model::{
-    AppKind, AppMetrics, BUSY_SHARE, Resource, Rules, SeenApp, Segment, Session, SpikeEvent,
-    ThreadStat, TrendPoint, compute_battery_shares, energy_weight, round1, round2,
+    ALWAYS_ACTIVE_MIN_SECS, AppKind, AppMetrics, BUSY_SHARE, Resource, Rules, SeenApp, Segment,
+    Session, SpikeEvent, ThreadStat, TrendPoint, compute_battery_shares, energy_weight, round1,
+    round2,
 };
 use crate::sensors::{
     DrmClient, DrmUsage, ProcKey, ProcSample, Strain, SystemSnapshot, is_xe_video_engine,
@@ -258,6 +259,8 @@ struct FullScan {
 pub struct SessionEngine {
     pub session: Session,
     pub seen_apps: BTreeMap<String, SeenApp>,
+    /// Apps that have been always active before. None while there are too few sessions to tell.
+    usually_active: Option<HashSet<String>>,
     has_baseline: bool,
     prev_boottime: f64,
     prev_wall_ts: u64,
@@ -275,6 +278,21 @@ pub struct SessionEngine {
     clock_ticks_per_sec: f64,
 }
 
+/// An app is called new among the always active ones only after this many earlier sessions.
+const SESSIONS_TO_KNOW: u64 = 3;
+
+fn usually_active(seen: &BTreeMap<String, SeenApp>) -> Option<HashSet<String>> {
+    // Something, like the desktop itself, is there in every session, so it tells their number.
+    let sessions = seen
+        .values()
+        .map(|a| a.active_sessions + a.calm_sessions)
+        .max()?;
+    (sessions >= SESSIONS_TO_KNOW).then(|| {
+        let known = seen.iter().filter(|(_, a)| a.active_sessions > 0);
+        known.map(|(id, _)| id.clone()).collect()
+    })
+}
+
 impl SessionEngine {
     pub fn new(
         session: Session,
@@ -283,6 +301,7 @@ impl SessionEngine {
     ) -> Self {
         Self {
             session,
+            usually_active: usually_active(&seen_apps),
             seen_apps,
             has_baseline: false,
             prev_boottime: 0.0,
@@ -340,6 +359,22 @@ impl SessionEngine {
         self.prev_thread_ticks.clear();
         self.watches.clear();
         self.prev_strain = None;
+    }
+
+    /// Remember which apps were always active in this session. Called once, when it ends.
+    pub fn count_always_active(&mut self) {
+        for (id, app) in self.session.merged_apps() {
+            if app.present_secs < ALWAYS_ACTIVE_MIN_SECS {
+                continue;
+            }
+            if let Some(seen) = self.seen_apps.get_mut(&id) {
+                if app.always_active() {
+                    seen.active_sessions += 1;
+                } else {
+                    seen.calm_sessions += 1;
+                }
+            }
+        }
     }
 
     /// Wake-ups and disk use since each process was last asked, added when the recording ends.
@@ -725,14 +760,13 @@ impl SessionEngine {
                 continue;
             }
 
-            self.seen_apps.insert(
-                app_id.clone(),
-                SeenApp {
-                    name: t.name.clone(),
-                    kind: t.kind.clone(),
-                    last_seen_ts: now_ts,
-                },
-            );
+            let seen = self
+                .seen_apps
+                .entry(app_id.clone())
+                .or_insert_with(|| SeenApp::new(t.name.clone(), t.kind.clone(), now_ts));
+            seen.name.clone_from(&t.name);
+            seen.kind = t.kind.clone();
+            seen.last_seen_ts = now_ts;
 
             let app = seg.apps.entry(app_id.clone()).or_insert_with(|| {
                 AppMetrics::new(
@@ -809,6 +843,12 @@ impl SessionEngine {
             } else {
                 watch.core_full_secs = 0.0;
             }
+            app.was_always_active = app.always_active();
+            app.active_is_new = app.was_always_active
+                && self
+                    .usually_active
+                    .as_ref()
+                    .is_some_and(|known| !known.contains(&app_id));
             if let Some((bytes, secs)) = watch.memory(t.rss_bytes, now_elapsed) {
                 app.ram_growth_bytes = bytes;
                 app.ram_growth_secs = secs;
@@ -1591,7 +1631,9 @@ fn report_marks(a: &AppMetrics) -> String {
             fmt_duration(a.ram_growth_secs)
         ));
     }
-    if a.always_active() {
+    if a.always_active() && a.active_is_new {
+        out.push_str(" · always active (new)");
+    } else if a.always_active() {
         out.push_str(" · always active");
     }
     out

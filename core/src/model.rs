@@ -147,15 +147,21 @@ pub struct AppMetrics {
     /// Memory growth still going on at the end, and how long it has gone on. 0 when there is none.
     pub ram_growth_bytes: u64,
     pub ram_growth_secs: f64,
+    /// It has been called always active, so it takes more rest to lose the mark than to avoid it.
+    pub was_always_active: bool,
+    /// Always active now, but never in the earlier sessions on this computer.
+    pub active_is_new: bool,
 }
 
 /// Using less than this share of one core counts as resting.
 pub const BUSY_SHARE: f64 = 0.01;
 /// An app is called always active when it is seen for this long and either rests less than a
 /// tenth of the time or wakes the processor this many times a second.
-const ALWAYS_ACTIVE_MIN_SECS: f64 = 60.0;
-const ALWAYS_ACTIVE_BUSY: f64 = 0.9;
-const ALWAYS_ACTIVE_WAKEUPS: f64 = 250.0;
+pub const ALWAYS_ACTIVE_MIN_SECS: f64 = 60.0;
+/// (share of the time, wake-ups a second) to get the mark, and to keep it. An app right at a single
+/// limit would get and lose it all the time.
+const ALWAYS_ACTIVE: (f64, f64) = (0.9, 250.0);
+const STILL_ALWAYS_ACTIVE: (f64, f64) = (0.8, 200.0);
 /// A shorter time with a full core is normal when something starts or opens.
 const CORE_FULL_MIN_SECS: f64 = 10.0;
 
@@ -209,6 +215,8 @@ impl AppMetrics {
             core_full_longest_secs: 0.0,
             ram_growth_bytes: 0,
             ram_growth_secs: 0.0,
+            was_always_active: false,
+            active_is_new: false,
         }
     }
 
@@ -244,9 +252,13 @@ impl AppMetrics {
 
     /// Hardly ever lets the processor rest, which matters most on battery.
     pub fn always_active(&self) -> bool {
+        let (busy, wakeups) = if self.was_always_active {
+            STILL_ALWAYS_ACTIVE
+        } else {
+            ALWAYS_ACTIVE
+        };
         self.present_secs >= ALWAYS_ACTIVE_MIN_SECS
-            && (self.busy_secs >= self.present_secs * ALWAYS_ACTIVE_BUSY
-                || self.wakeups_per_sec() >= ALWAYS_ACTIVE_WAKEUPS)
+            && (self.busy_secs >= self.present_secs * busy || self.wakeups_per_sec() >= wakeups)
     }
 
     /// How many cores were full at once on average while any was. 0 if none was for long enough.
@@ -320,6 +332,8 @@ impl AppMetrics {
             .max(other.core_full_longest_secs);
         self.ram_growth_bytes = other.ram_growth_bytes;
         self.ram_growth_secs = other.ram_growth_secs;
+        self.was_always_active |= other.was_always_active;
+        self.active_is_new |= other.active_is_new;
     }
 
     pub fn to_json(&self, session_active_secs: f64, battery_share_pct: Option<f64>) -> Value {
@@ -456,6 +470,10 @@ impl AppMetrics {
             map.insert(key.into(), Value::Num(round2(v)));
         }
         map.insert("always_active".into(), Value::Bool(self.always_active()));
+        map.insert(
+            "active_is_new".into(),
+            Value::Bool(self.always_active() && self.active_is_new),
+        );
         map.insert("wakeups_all_threads".into(), Value::Bool(true));
         if let Some(share) = battery_share_pct {
             map.insert("battery_impact_pct".into(), Value::Num(round1(share)));
@@ -495,6 +513,7 @@ impl AppMetrics {
             .map(|a| a.iter().filter_map(ThreadStat::from_json).collect())
             .unwrap_or_default();
         let num = |key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let flag = |key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
         Some(Self {
             id,
             name,
@@ -565,6 +584,8 @@ impl AppMetrics {
             core_full_longest_secs: num("core_full_longest_secs"),
             ram_growth_bytes: num("ram_growth_bytes") as u64,
             ram_growth_secs: num("ram_growth_secs"),
+            was_always_active: flag("always_active"),
+            active_is_new: flag("active_is_new"),
         })
     }
 }
@@ -1280,25 +1301,36 @@ pub struct SeenApp {
     pub name: String,
     pub kind: AppKind,
     pub last_seen_ts: u64,
+    /// In how many sessions it was always active, and in how many it wasn't.
+    pub active_sessions: u64,
+    pub calm_sessions: u64,
 }
 
 impl SeenApp {
+    pub fn new(name: String, kind: AppKind, last_seen_ts: u64) -> Self {
+        Self {
+            name,
+            kind,
+            last_seen_ts,
+            active_sessions: 0,
+            calm_sessions: 0,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         obj([
             ("name", Value::Str(self.name.clone())),
             ("kind", Value::Str(self.kind.as_str().into())),
             ("last_seen_ts", Value::Num(self.last_seen_ts as f64)),
+            ("active_sessions", Value::Num(self.active_sessions as f64)),
+            ("calm_sessions", Value::Num(self.calm_sessions as f64)),
         ])
     }
 
     pub fn from_json(id: &str, v: &Value) -> Option<Self> {
         if let Some(s) = v.as_str() {
             // Backwards compatibility with legacy string-only seen.json entries.
-            return Some(Self {
-                name: s.to_string(),
-                kind: infer_legacy_kind(id, s),
-                last_seen_ts: 0,
-            });
+            return Some(Self::new(s.to_string(), infer_legacy_kind(id, s), 0));
         }
         let name = v.get("name")?.as_str()?.to_string();
         let kind = v
@@ -1306,11 +1338,11 @@ impl SeenApp {
             .and_then(Value::as_str)
             .map(AppKind::from_str)
             .unwrap_or_else(|| infer_legacy_kind(id, &name));
-        let last_seen_ts = v.get("last_seen_ts").and_then(Value::as_u64).unwrap_or(0);
+        let num = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
         Some(Self {
-            name,
-            kind,
-            last_seen_ts,
+            active_sessions: num("active_sessions"),
+            calm_sessions: num("calm_sessions"),
+            ..Self::new(name, kind, num("last_seen_ts"))
         })
     }
 }
