@@ -264,14 +264,14 @@ TestCase {
             run("mail", 300, 5, 100), run("web", 300, 20, 500), run("web", 100, 50, 700), run("web", 200, 30, 700), run("mail", 100, 4.5, 100)
         ])
         compare(lines.map(l => l.name).join(), "web,mail")
-        compare(lines[0].text, "40 → 20 s/hour · 700 MB → 500 MB · 3 runs")
+        compare(lines[0].text, "40 → 20 s/hour · 700 MB → 500 MB · 3 sessions")
         compare(lines[0].change, -1)
         compare(lines[0].details.split("\n").length, 3)
         // A small difference isn't coloured, and equal numbers are shown once.
-        compare(lines[1].text, "4.5 → 5.0 s/hour · 100 MB · 2 runs")
+        compare(lines[1].text, "4.5 → 5.0 s/hour · 100 MB · 2 sessions")
         compare(lines[1].change, 0)
         const one = Logic.trendLines([run("web", 1, 12.3, 500)])[0]
-        compare(one.text, "12 s/hour · 500 MB · 1 run")
+        compare(one.text, "12 s/hour · 500 MB · 1 session")
         compare(Logic.trendLines(null).length, 0)
     }
 
@@ -353,5 +353,15 @@ TestCase {
         const brief = { id: "c", active_secs: 12 }
         compare(Logic.currentSession(brief, history, false), brief, "can still be saved")
         compare(Logic.currentSession(null, history, false), null)
+    }
+
+    function test_settings_lists_show_the_value_in_use() {
+        const days = [{ text: "1 week", days: 7 }, { text: "Always", days: 0 }]
+        compare(Logic.withCurrent(days, "days", 7, "days").length, 2)
+        compare(Logic.withCurrent(days, "days", undefined, "days").length, 2)
+        const own = Logic.withCurrent(days, "days", 3, "days")
+        compare(own[Logic.indexOfValue(own, "days", 3)].text, "3 days")
+        compare(Logic.withCurrent([{ text: "1 second", ms: 1000 }], "ms", 2500, "seconds")[1].text, "2.5 seconds")
+        compare(Logic.indexOfValue(days, "days", 0), 1)
     }
 }

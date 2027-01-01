@@ -126,8 +126,8 @@ ColumnLayout {
                     QQC2.ToolTip.text: "Part #" + (item.index + 1)
                         + " (" + Logic.cutShort(item.modelData.cut_reason) + ") · "
                         + Logic.fmtDuration(item.modelData.active_secs)
-                        + ((item.modelData.spike_count || 0) > 0 ? (" · " + item.modelData.spike_count + " spike(s)") : "")
-                        + "\nClick: inspect (click again to clear) · Shift+click: add/remove · Alt+click: range"
+                        + ((item.modelData.spike_count || 0) > 0 ? (" · " + item.modelData.spike_count + (item.modelData.spike_count === 1 ? " spike" : " spikes")) : "")
+                        + "\nClick: show only this part, or all again\nShift+click: add or remove · Alt+click: a range"
                 }
             }
         }

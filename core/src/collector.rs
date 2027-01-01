@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::desktop::DesktopCatalog;
 use crate::findings::finding;
-use crate::model::{Segment, Session, SpikeEvent};
+use crate::model::{Rules, Segment, Session, SpikeEvent};
 use crate::opendeck::OpenDeckCatalog;
 use crate::sensors::{SensorReader, SysRoot};
 use crate::session::{SessionEngine, build_trend_points};
@@ -50,7 +50,7 @@ impl SleepInhibitor {
         cmd.args([
             "--what=sleep:idle",
             "--who=Culprit",
-            "--why=Resource monitoring (sleep block explicitly enabled)",
+            "--why=Recording (turned on in Culprit's settings)",
             "--mode=block",
             "sleep",
             "infinity",
@@ -129,6 +129,36 @@ fn reap_children(children: &mut Vec<Child>) {
     children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 }
 
+/// Save a session that has ended to History, and its trends. A run under 30 s is saved only if it
+/// was starred, named or showed something unusual.
+fn save_finished(store: &Store, session: &Session, rules: &Rules) {
+    if session.active_secs() >= 30.0 || session.is_kept() || finding(session, rules).is_some() {
+        let _ = store.save_history(session);
+        let _ = store.append_trends(&build_trend_points(session, rules));
+    }
+}
+
+/// A recording that was cut off, as in a power cut, never got to save itself. Do it now.
+/// Call only when no collector is running.
+pub fn finish_cut_off(store: &Store) {
+    // Holding the lock means that none is just starting either.
+    let Ok(Some(_lock)) = store.try_lock_collector() else {
+        return;
+    };
+    finish_cut_off_locked(store);
+}
+
+fn finish_cut_off_locked(store: &Store) {
+    let Some(mut session) = store.load_active().filter(|s| s.state != "stopped") else {
+        return;
+    };
+    session.state = "stopped".to_string();
+    session.forget_cleared();
+    if store.save_active(&session).is_ok() {
+        save_finished(store, &session, &store.load_rules());
+    }
+}
+
 pub fn run_collector(
     store: &Store,
     until_ts: u64,
@@ -141,6 +171,8 @@ pub fn run_collector(
     let Some(_collector_lock) = store.try_lock_collector()? else {
         return Ok(());
     };
+
+    finish_cut_off_locked(store);
 
     // Clear any stale control commands left over from an earlier run.
     let _ = store.drain_controls();
@@ -344,15 +376,7 @@ pub fn run_collector(
 
     let _ = store.save_active(&engine.session);
     let _ = store.save_seen(&engine.seen_apps);
-    // A shorter run is saved only if it was starred, named or showed something unusual.
-    if engine.session.active_secs() >= 30.0
-        || engine.session.is_kept()
-        || finding(&engine.session, &rules).is_some()
-    {
-        let _ = store.save_history(&engine.session);
-        let trends = build_trend_points(&engine.session, &rules);
-        let _ = store.append_trends(&trends);
-    }
+    save_finished(store, &engine.session, &rules);
     let _ = store.prune_history(&rules, end_ts);
     let _ = store.prune_seen(&rules, end_ts);
     store.clear_collector_pid(my_pid);
@@ -364,6 +388,39 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_recording_that_was_cut_off_reaches_history_once() {
+        let (store, dir) = tmp_store("cutoff");
+        let mut s = Session::from_json(
+            &crate::json::parse(
+                r#"{"id":"20260101-120000","start_ts":1000,"end_ts":1600,"state":"recording",
+                "segments":[{"index":0,"start_ts":1000,"end_ts":1600,"active_secs":600,"apps":[]}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        store.save_active(&s).unwrap();
+        finish_cut_off(&store);
+        assert_eq!(store.load_active().unwrap().state, "stopped");
+        assert_eq!(store.load_session(&s.id).unwrap().end_ts, 1600);
+        assert_eq!(store.count_history(), 1);
+
+        // Deleted in History: it must not come back.
+        store.delete_history(&s.id).unwrap();
+        finish_cut_off(&store);
+        assert_eq!(store.count_history(), 0);
+
+        // A running recording is left alone.
+        s.state = "recording".into();
+        store.save_active(&s).unwrap();
+        let lock = store.try_lock_collector().unwrap();
+        finish_cut_off(&store);
+        assert_eq!(store.load_active().unwrap().state, "recording");
+        assert_eq!(store.count_history(), 0);
+        drop(lock);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     fn tmp_store(name: &str) -> (Store, std::path::PathBuf) {
         let nanos = SystemTime::now()

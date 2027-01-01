@@ -11,47 +11,42 @@ KCM.SimpleKCM {
     Component.onCompleted: Backend.refresh()
 
     Kirigami.FormLayout {
-        C.ComboBox {
+        ChoiceBox {
             Kirigami.FormData.label: "Keep important sessions for"
-            textRole: "text"
-            valueRole: "days"
-            model: [
+            setting: "retention_days"
+            key: "days"
+            fallback: 30
+            choices: [
                 { text: "1 week", days: 7 },
                 { text: "2 weeks", days: 14 },
                 { text: "30 days (default)", days: 30 },
                 { text: "90 days", days: 90 },
                 { text: "Always", days: 0 }
             ]
-            currentIndex: {
-                const d = Backend.rules.retention_days
-                for (let i = 0; i < model.length; i++) if (model[i].days === d) return i
-                return 2
-            }
-            onActivated: Backend.setRuleOption("retention_days", currentValue)
         }
 
-        C.ComboBox {
+        ChoiceBox {
             Kirigami.FormData.label: "Keep quiet sessions for"
-            textRole: "text"
-            valueRole: "days"
-            model: [
+            setting: "quiet_days"
+            key: "days"
+            fallback: 2
+            choices: [
                 { text: "1 day", days: 1 },
                 { text: "2 days (default)", days: 2 },
                 { text: "1 week", days: 7 },
                 { text: "30 days", days: 30 },
                 { text: "Always", days: 0 }
             ]
-            currentIndex: {
-                const d = Backend.rules.quiet_days
-                for (let i = 0; i < model.length; i++) if (model[i].days === d) return i
-                return 1
-            }
-            onActivated: Backend.setRuleOption("quiet_days", currentValue)
         }
 
+        Hint {
+            text: "A session is important if an app stood out in it, or if memory, graphics memory or the disk ran short. History shows why. Sessions you star or name are never deleted automatically. Old ones are deleted when a recording ends."
+        }
+
+        Item { Kirigami.FormData.isSection: true }
         C.CheckBox {
             Kirigami.FormData.label: "Trends"
-            text: "Keep compact trend snapshots for pinned and focused apps"
+            text: "Follow pinned and always focused apps from session to session"
             checked: Backend.rules.track_trends
             onToggled: Backend.setRuleOption("track_trends", checked)
         }
@@ -61,12 +56,8 @@ KCM.SimpleKCM {
         RowLayout {
             Kirigami.FormData.label: "Stored data"
             C.Label {
-                text: Backend.historyCount + " saved session(s) · " + Logic.fmtBytes(Backend.storageBytes)
+                text: Backend.historyCount + (Backend.historyCount === 1 ? " saved session · " : " saved sessions · ") + Logic.fmtBytes(Backend.storageBytes)
             }
-        }
-
-        Hint {
-            text: "A session is important if an app stood out in it, or if memory, graphics memory or the disk ran short. History shows why. Sessions you star or name are never deleted automatically. Settings here apply right away."
         }
     }
 }

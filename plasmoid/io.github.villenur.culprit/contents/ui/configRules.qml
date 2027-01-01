@@ -26,7 +26,7 @@ KCM.SimpleKCM {
         C.Label {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
-            text: "Every app, OpenDeck plugin, and system service Culprit has seen. Pin keeps an app at the top, Focus samples it faster with deeper details, and Ignore hides it from lists and spike alerts. Changes here apply right away."
+            text: "Every app, OpenDeck plugin and system service seen so far. Pin keeps it at the top and follows it in Trends. Focus also checks it more often, with more details. Ignore hides it and its spikes. These stay until you change them, and apply right away."
         }
 
         RowLayout {
@@ -35,7 +35,7 @@ KCM.SimpleKCM {
             C.TextField {
                 id: searchField
                 Layout.fillWidth: true
-                placeholderText: "Search apps, plugins, or system services…"
+                placeholderText: "Search…"
                 text: page.searchQuery
                 onTextChanged: page.searchQuery = text
             }
@@ -45,37 +45,32 @@ KCM.SimpleKCM {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
             C.Label {
-                text: "Remove unseen apps after:"
+                text: "Remove from this list when not seen for"
                 font: Kirigami.Theme.smallFont
             }
-            C.ComboBox {
-                textRole: "text"
-                valueRole: "days"
-                model: [
-                    { text: "7 days", days: 7 },
-                    { text: "14 days", days: 14 },
+            ChoiceBox {
+                setting: "forget_inactive_days"
+                key: "days"
+                fallback: 30
+                choices: [
+                    { text: "1 week", days: 7 },
+                    { text: "2 weeks", days: 14 },
                     { text: "30 days (default)", days: 30 },
                     { text: "90 days", days: 90 },
                     { text: "Never", days: 0 }
                 ]
-                currentIndex: {
-                    const d = Backend.rules?.forget_inactive_days ?? 30
-                    for (let i = 0; i < model.length; i++) if (model[i].days === d) return i
-                    return 2
-                }
-                onActivated: Backend.setRuleOption("forget_inactive_days", currentValue)
             }
         }
 
         Hint {
-            text: "Uninstalled or unused apps without Pin, Focus, or Ignore rules are removed automatically after this period. Apps with rules are always kept."
+            text: "Only this list is cleaned, not the apps themselves. Those with Pin, Focus or Ignore always stay."
         }
 
         C.Label {
             visible: page.totalCount === 0
             text: page.searching
                 ? "No apps match your search."
-                : "No apps recorded yet. Start a monitoring session first."
+                : "No apps yet. Start a recording first."
             opacity: 0.72
         }
 
@@ -181,7 +176,7 @@ KCM.SimpleKCM {
                         C.ToolButton {
                             icon.name: "edit-delete-symbolic"
                             onClicked: Backend.setAppRule("forget", row.modelData.id)
-                            C.ToolTip.text: "Forget this app"
+                            C.ToolTip.text: "Remove from this list, with its Pin, Focus and Ignore"
                             C.ToolTip.visible: hovered
                         }
                     }

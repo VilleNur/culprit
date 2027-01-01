@@ -64,7 +64,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "Culprit — quiet, on-demand app resource, OpenDeck plugin, and spike monitor
+        "Culprit — find out which app uses the computer's resources, and what caused a spike
 
 USAGE:
   culprit status [--session <ID>] [--segment <PARTS>] [--ui-open] [--json]
@@ -72,7 +72,7 @@ USAGE:
   culprit extend <MIN>
   culprit stop | reset | clear-spikes | restore-spikes
   culprit rules get | pin <ID> | unpin <ID> | focus <ID> | unfocus <ID> | ignore <ID> | unignore <ID> | forget <ID> | prune
-  culprit rules session-focus <ID> | session-unfocus <ID> | session-ignore <ID> | session-unignore <ID>
+  culprit rules session-focus <ID> | session-unfocus <ID> | session-ignore <ID> | session-unignore <ID> [--session <ID>]
   culprit rules set <KEY> <VALUE>
   culprit history list | show <ID> | keep <ID> | unkeep <ID> | label <ID> <TEXT> | delete <ID> | prune [--json]
   culprit compare <BASE_ID> <ID1> [ID2 ...] [--json]
@@ -81,7 +81,8 @@ USAGE:
   culprit plugins [--json]
 
 A session rule lasts for the current session, the others until you change them.
-PARTS are counted from 0: one (2), several (0,2) or a range (0-3)."
+PARTS are counted from 0: one (2), several (0,2) or a range (0-3).
+KEYs are listed in README.md."
     );
 }
 
@@ -97,16 +98,10 @@ fn cmd_status(store: &Store, args: &[String]) -> Result<(), String> {
         store.touch_ui_active();
     }
 
-    let mut active = store.load_active();
-
-    // If collector died unexpectedly, mark session stopped cleanly.
-    if running_pid.is_none()
-        && let Some(ref mut sess) = active
-        && sess.state != "stopped"
-    {
-        sess.state = "stopped".to_string();
-        let _ = store.save_active(sess);
+    if running_pid.is_none() {
+        collector::finish_cut_off(store);
     }
+    let active = store.load_active();
 
     let viewed = if let Some(sid) = session_override {
         store.load_session(sid)
@@ -462,11 +457,8 @@ fn cmd_stop(store: &Store) -> Result<(), String> {
         unsafe {
             kill(pid as i32, SIGTERM);
         }
-    } else if let Some(mut sess) = store.load_active()
-        && sess.state != "stopped"
-    {
-        sess.state = "stopped".to_string();
-        store.save_active(&sess)?;
+    } else {
+        collector::finish_cut_off(store);
     }
     Ok(())
 }
@@ -801,12 +793,13 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
                         &format!(" — {}", s.label)
                     };
                     println!(
-                        "{}{keep}{lbl} · {} ({} part{}, {} spikes) · {}",
+                        "{}{keep}{lbl} · {} ({} part{}, {} spike{}) · {}",
                         s.id,
                         fmt_duration(s.active_secs()),
                         s.segments.len(),
                         if s.segments.len() == 1 { "" } else { "s" },
                         s.all_spikes().len(),
+                        if s.all_spikes().len() == 1 { "" } else { "s" },
                         findings::finding(&s, &rules).unwrap_or("Nothing unusual".into())
                     );
                 }

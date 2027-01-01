@@ -14,25 +14,25 @@ KCM.SimpleKCM {
         C.CheckBox {
             id: opt_showRecDot
             Kirigami.FormData.label: "Icon"
-            text: "Show a small red dot while recording"
+            text: "Red dot while recording"
         }
         C.CheckBox {
             id: opt_showSpikeTint
-            text: "Tint the icon when a spike has been caught"
+            text: "Orange icon when a spike was caught"
         }
         C.CheckBox {
             id: opt_showTimeInPanel
-            text: "Show elapsed session time beside the icon"
+            text: "Recording time beside the icon"
         }
         Item { Kirigami.FormData.isSection: true }
         C.ComboBox {
             id: opt_middleClick
             Kirigami.FormData.label: "Middle-click"
-            model: ["Start or stop monitoring", "Copy report"]
+            model: ["Start or stop recording", "Copy report"]
         }
         Item { Kirigami.FormData.isSection: true }
         Hint {
-            text: "Panel and Pop-up options apply to this panel only. Monitoring rules, pinned apps, and history are shared across all panels and the culprit command."
+            text: "Panel and Pop-up & Hover are for this panel only, after you press Apply. The settings on the other pages are shared by all panels and apply right away."
         }
     }
 }

@@ -58,7 +58,7 @@ ColumnLayout {
             visible: !root.current
             icon.name: "document-open-symbolic"
             onClicked: root.view.openSession(root.meta.id)
-            QQC2.ToolTip.text: "Open this session to inspect its apps and spikes"
+            QQC2.ToolTip.text: "Open: see its apps and spikes"
             QQC2.ToolTip.visible: hovered
         }
 
@@ -104,8 +104,8 @@ ColumnLayout {
                 }
             }
             QQC2.ToolTip.text: !root.view.baselineId
-                ? "Set this session as the baseline to compare others against"
-                : (root.isBaseline ? "Click to clear baseline" : (root.isTarget ? "Remove from comparison" : "Add this session to the comparison against the baseline"))
+                ? "Compare other sessions with this one"
+                : (root.isBaseline ? "The others are compared with this one. Click to stop." : (root.isTarget ? "Remove from comparison" : "Compare this session with the baseline"))
             QQC2.ToolTip.visible: hovered
         }
 

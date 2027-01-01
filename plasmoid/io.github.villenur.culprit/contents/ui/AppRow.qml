@@ -231,10 +231,10 @@ ColumnLayout {
                 opacity: root.app._pinned ? 1.0 : 0.65
                 onClicked: root.pinToggled(root.app.id, !root.app._pinned)
                 QQC2.ToolTip.text: root.app._pinned
-                    ? "Pinned to top of list — click to unpin"
+                    ? "Pinned: kept at the top and in Trends. Click to unpin."
                     : (root.isSystemGroup
-                        ? "Pin System to top of list and track system services in trends"
-                        : "Pin to top of list and track across sessions")
+                        ? "Pin: keep System at the top"
+                        : "Pin: keep at the top and follow in Trends")
                 QQC2.ToolTip.visible: hovered
                 QQC2.ToolTip.delay: K.Units.toolTipDelay
             }
@@ -313,7 +313,7 @@ ColumnLayout {
                 spacing: 4
 
                 C.Label {
-                    text: "System services (heaviest & spiking first):"
+                    text: "System services, worst first:"
                     font: K.Theme.smallFont
                     opacity: 0.72
                 }

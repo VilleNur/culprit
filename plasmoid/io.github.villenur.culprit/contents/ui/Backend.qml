@@ -12,6 +12,7 @@ QtObject {
     property bool running: false
     property bool hasBattery: false
     property string error: ""
+    property string actionError: "" // why the latest click failed, shown for a while
     property var selectedSegments: [] // [] = whole session, [0, 2, ...] = selected parts
     property string viewedSessionId: "" // empty = active/live session
 
@@ -24,7 +25,7 @@ QtObject {
     property var rules: ({
         pinned: [], focused: [], ignored: [], seen_names: {}, seen_apps: {},
         normal_ms: 2000, focus_ms: 500, focus_only: false,
-        persistent: true, inhibit_sleep: false, retention_days: 7,
+        persistent: true, inhibit_sleep: false, retention_days: 30, quiet_days: 2,
         forget_inactive_days: 30,
         track_trends: true, cpu_spike_pct: 30, gpu_spike_pct: 40,
         sensitivity: "normal", spike_min_secs: 2, anomaly_cpu_pct: 4.5, anomaly_gpu_pct: 12,
@@ -82,12 +83,21 @@ QtObject {
             } else if (source.indexOf("#trends:") >= 0) {
                 try { backend.trends = JSON.parse(out || "[]") } catch (e) {}
             } else if (source.indexOf("#compare:") >= 0) {
+                if (exitCode !== 0) backend.showActionError(err)
                 try { backend.comparison = JSON.parse(out || "null") } catch (e) {}
             } else if (source.indexOf("#report:") >= 0) {
-                backend.lastReport = data.stdout || ""
+                if (exitCode !== 0 || !out) {
+                    backend.showActionError(err || "The report could not be made.")
+                    return
+                }
+                backend.lastReport = data.stdout
                 backend.reportReady(backend.lastReport)
             } else if (source.indexOf("#action:") >= 0) {
-                if (exitCode !== 0 && err) backend.error = err
+                if (exitCode !== 0) backend.showActionError(err)
+                refreshSoon.restart()
+            } else if (source.indexOf("#history-action:") >= 0) {
+                if (exitCode !== 0) backend.showActionError(err)
+                backend.reloadHistory = true
                 refreshSoon.restart()
             }
         }
@@ -109,8 +119,23 @@ QtObject {
         repeat: false
         onTriggered: {
             backend.refresh()
-            if (backend.activeViews > 0) backend.loadHistory()
+            // Reading all saved sessions takes a while, so not after every click.
+            if (backend.reloadHistory && backend.activeViews > 0) {
+                backend.reloadHistory = false
+                backend.loadHistory()
+            }
         }
+    }
+
+    property bool reloadHistory: false
+    property Timer actionErrorTimer: Timer {
+        interval: 10000
+        onTriggered: backend.actionError = ""
+    }
+
+    function showActionError(text) {
+        actionError = String(text || "That didn't work.").replace(/^culprit: /, "")
+        actionErrorTimer.restart()
     }
 
     function runTagged(tag, cmdLine) {
@@ -168,7 +193,7 @@ QtObject {
     // Several rule commands for one app, in this order. The session ones go to the shown session.
     function runRules(commands, appId) {
         const saved = viewingHistory ? (" --session " + Logic.shellQuote(viewedSessionId)) : ""
-        runTagged("action", commands.map(c => bin + " rules " + c + " " + Logic.shellQuote(appId)
+        runTagged(viewingHistory ? "history-action" : "action", commands.map(c => bin + " rules " + c + " " + Logic.shellQuote(appId)
             + (c.startsWith("session-") ? saved : "")).join(" && "))
     }
 
@@ -183,16 +208,16 @@ QtObject {
     function loadTrends() { runTagged("trends", bin + " trends --json") }
 
     function keepSession(id, keep) {
-        runTagged("action", bin + " history " + (keep ? "keep " : "unkeep ") + Logic.shellQuote(id))
+        runTagged("history-action", bin + " history " + (keep ? "keep " : "unkeep ") + Logic.shellQuote(id))
     }
 
     function labelSession(id, text) {
-        runTagged("action", bin + " history label " + Logic.shellQuote(id) + " " + Logic.shellQuote(text))
+        runTagged("history-action", bin + " history label " + Logic.shellQuote(id) + " " + Logic.shellQuote(text))
     }
 
     function deleteSession(id) {
         if (viewedSessionId === id) viewedSessionId = ""
-        runTagged("action", bin + " history delete " + Logic.shellQuote(id))
+        runTagged("history-action", bin + " history delete " + Logic.shellQuote(id))
     }
 
     function compareSessions(baseId, targetIds) {

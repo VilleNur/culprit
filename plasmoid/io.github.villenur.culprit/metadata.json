@@ -8,7 +8,7 @@
     ],
     "BugReportUrl": "https://github.com/VilleNur/culprit/issues",
     "Category": "System Information",
-    "Description": "Quiet on-demand app resource, OpenDeck plugin, and spike monitor",
+    "Description": "Find out which app uses the processor, memory, graphics card and battery, and what caused a spike",
     "Icon": "utilities-system-monitor-symbolic",
     "Id": "io.github.villenur.culprit",
     "License": "MIT",

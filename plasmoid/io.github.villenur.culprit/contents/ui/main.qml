@@ -45,6 +45,14 @@ PlasmoidItem {
         : []
     readonly property int ignoredCount: Logic.hiddenCount(Backend.apps, Backend.rules, Backend.session)
 
+    function openHistory() {
+        showHistory = true
+        // Its first row is the running session, not the saved one being viewed.
+        if (Backend.viewingHistory) Backend.exitInspect()
+        Backend.loadHistory()
+        Backend.loadTrends()
+    }
+
     function clickRule(rule, id, name, ctrl) {
         const st = Logic.ruleState(id, Backend.rules, Backend.session)
         const how = rule === "focus"
@@ -309,9 +317,9 @@ PlasmoidItem {
                     icon.name: "go-previous-symbolic"
                     onClicked: {
                         if (root.showHistory) root.showHistory = false
-                        else Backend.exitInspect()
+                        else root.openHistory()
                     }
-                    QQC2.ToolTip.text: root.showHistory ? "Back to monitor" : "Back to live session"
+                    QQC2.ToolTip.text: root.showHistory ? "Back" : "Back to History"
                     QQC2.ToolTip.visible: hovered
                 }
 
@@ -339,13 +347,7 @@ PlasmoidItem {
                 C.ToolButton {
                     visible: !root.showHistory
                     icon.name: "view-history"
-                    onClicked: {
-                        root.showHistory = true
-                        // Its first row is the running session, not the saved one being viewed.
-                        if (Backend.viewingHistory) Backend.exitInspect()
-                        Backend.loadHistory()
-                        Backend.loadTrends()
-                    }
+                    onClicked: root.openHistory()
                     QQC2.ToolTip.text: "Saved sessions, names and comparison"
                     QQC2.ToolTip.visible: hovered
                 }
@@ -354,14 +356,14 @@ PlasmoidItem {
                     visible: !root.showHistory && !!Backend.session
                     icon.name: "edit-copy-symbolic"
                     onClicked: Backend.requestReport("", Backend.selectedSegments)
-                    QQC2.ToolTip.text: "Copy report (username/host redacted — review before sharing)"
+                    QQC2.ToolTip.text: "Copy a report as text, without your user and computer name. Check it before sharing."
                     QQC2.ToolTip.visible: hovered
                 }
 
                 C.ToolButton {
                     icon.name: "configure"
                     onClicked: Plasmoid.internalAction("configure").trigger()
-                    QQC2.ToolTip.text: "Configure Culprit"
+                    QQC2.ToolTip.text: "Settings"
                     QQC2.ToolTip.visible: hovered
                 }
 
@@ -393,7 +395,7 @@ PlasmoidItem {
                     Layout.fillWidth: true
                     visible: false
                     type: K.MessageType.Positive
-                    text: "Report copied to clipboard."
+                    text: "Report copied."
                 }
 
                 K.InlineMessage {
@@ -413,14 +415,21 @@ PlasmoidItem {
                     ]
                 }
 
+                K.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: Backend.actionError.length > 0
+                    type: K.MessageType.Error
+                    text: Backend.actionError
+                }
+
                 // Banner when viewing an older session opened from History
                 K.InlineMessage {
                     Layout.fillWidth: true
                     visible: !root.showHistory && Backend.viewingHistory
-                    text: "Viewing a saved session."
+                    text: "Saved session from " + Logic.fmtDateShort(Backend.session?.start_ts || 0)
                     actions: [
                         K.Action {
-                            text: "Back to live"
+                            text: "Close"
                             onTriggered: Backend.exitInspect()
                         }
                     ]
@@ -520,7 +529,7 @@ PlasmoidItem {
                                 visible: !!Backend.session && !Backend.isRecording
                                 icon.name: "edit-clear-symbolic"
                                 onClicked: Backend.reset()
-                                QQC2.ToolTip.text: "Clear current readout"
+                                QQC2.ToolTip.text: "Clear the view. Saved sessions stay in History."
                                 QQC2.ToolTip.visible: hovered
                             }
                         }
@@ -625,8 +634,8 @@ PlasmoidItem {
                                 text: root.spikeViewMode === 0 ? "Timeline" : "By app"
                                 onClicked: root.cfg.lastSpikeView = (root.spikeViewMode === 0 ? 1 : 0)
                                 QQC2.ToolTip.text: root.spikeViewMode === 0
-                                    ? "Switch to chronological spike timeline"
-                                    : "Group spikes by app (worst culprits first)"
+                                    ? "Show spikes in the order they happened, latest first"
+                                    : "Group spikes by app, worst first"
                                 QQC2.ToolTip.visible: hovered
                             }
                             C.ToolButton {
@@ -679,7 +688,7 @@ PlasmoidItem {
                                                         Layout.fillWidth: true
                                                     }
                                                     Rectangle {
-                                                        visible: sgrp.grp.app_kind === "opendeck_plugin" || sgrp.grp.app_kind === "opendeck_host"
+                                                        visible: sgrp.grp.app_kind === "opendeck_plugin"
                                                         radius: 3
                                                         color: Qt.alpha(K.Theme.highlightColor, 0.18)
                                                         implicitWidth: sgOd.implicitWidth + 8
@@ -687,7 +696,7 @@ PlasmoidItem {
                                                         C.Label {
                                                             id: sgOd
                                                             anchors.centerIn: parent
-                                                            text: sgrp.grp.app_kind === "opendeck_host" ? "OpenDeck" : "Deck plugin"
+                                                            text: "Deck plugin"
                                                             font.pixelSize: Math.max(9, K.Theme.smallFont.pixelSize - 1)
                                                             color: K.Theme.highlightColor
                                                         }
@@ -854,7 +863,7 @@ PlasmoidItem {
                             font: K.Theme.smallFont
                             wrapMode: Text.WordWrap
                             text: Backend.isRecording && Backend.apps.length === 0
-                                ? "Collecting first samples…"
+                                ? "Taking the first readings…"
                                 : "No apps in this view."
                         }
 

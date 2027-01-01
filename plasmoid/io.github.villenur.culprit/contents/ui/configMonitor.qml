@@ -15,51 +15,43 @@ KCM.SimpleKCM {
 
     Kirigami.FormLayout {
         C.CheckBox {
-            Kirigami.FormData.label: "Session lifetime"
-            text: "Keep running across Plasma restarts"
+            Kirigami.FormData.label: "Plasma restart"
+            text: "Keep recording when Plasma restarts"
             checked: Backend.rules.persistent
             onToggled: Backend.setRuleOption("persistent", checked)
         }
         Hint {
-            text: "Persistent runs cleanly start a new part after sleep or a Plasma restart. When unchecked, restarting Plasma ends the session. Either way, nothing runs while Monitoring is Off. Changes take effect on the next session."
+            text: "The session goes on as a new part, as it does after sleep. When this is off, a Plasma restart ends the session. Takes effect from the next session."
         }
 
         Item { Kirigami.FormData.isSection: true }
-        C.ComboBox {
+        ChoiceBox {
             Kirigami.FormData.label: "Check every"
-            textRole: "text"
-            valueRole: "ms"
-            model: [
+            setting: "normal_ms"
+            key: "ms"
+            unit: "seconds"
+            fallback: 2000
+            choices: [
                 { text: "0.5 seconds", ms: 500 },
                 { text: "1 second", ms: 1000 },
                 { text: "2 seconds (default)", ms: 2000 },
                 { text: "5 seconds", ms: 5000 }
             ]
-            currentIndex: {
-                const v = Backend.rules.normal_ms
-                for (let i = 0; i < model.length; i++) if (model[i].ms === v) return i
-                return 2
-            }
-            onActivated: Backend.setRuleOption("normal_ms", currentValue)
         }
-        C.ComboBox {
+        ChoiceBox {
             Kirigami.FormData.label: "Focused apps every"
-            textRole: "text"
-            valueRole: "ms"
-            model: [
+            setting: "focus_ms"
+            key: "ms"
+            unit: "seconds"
+            fallback: 500
+            choices: [
                 { text: "0.25 seconds", ms: 250 },
                 { text: "0.5 seconds (default)", ms: 500 },
                 { text: "1 second", ms: 1000 }
             ]
-            currentIndex: {
-                const v = Backend.rules.focus_ms
-                for (let i = 0; i < model.length; i++) if (model[i].ms === v) return i
-                return 1
-            }
-            onActivated: Backend.setRuleOption("focus_ms", currentValue)
         }
         C.CheckBox {
-            text: "Only watch focused apps (ignore everything else)"
+            text: "While an app is focused, watch only focused apps"
             checked: Backend.rules.focus_only
             onToggled: Backend.setRuleOption("focus_only", checked)
         }
@@ -101,7 +93,7 @@ KCM.SimpleKCM {
         }
         Hint {
             visible: page.level === "custom"
-            text: "CPU % is measured across all cores combined (100% = every core at 100%). On a 16-thread CPU, one runaway thread uses about 6.2%, so 4.5% catches single-thread hangs."
+            text: "100% means all processor cores together. With 16 threads, one stuck thread uses about 6%, so 4.5% catches it."
         }
         C.SpinBox {
             visible: page.level === "custom"
@@ -119,7 +111,7 @@ KCM.SimpleKCM {
         }
         C.CheckBox {
             Kirigami.FormData.label: "Notifications"
-            text: "Send a desktop notification when a spike is caught"
+            text: "Notify when a spike is caught"
             checked: Backend.rules.notify_spikes
             onToggled: Backend.setRuleOption("notify_spikes", checked)
         }
@@ -127,7 +119,7 @@ KCM.SimpleKCM {
         Item { Kirigami.FormData.isSection: true }
         C.CheckBox {
             Kirigami.FormData.label: "Sleep"
-            text: "Keep the computer awake while monitoring"
+            text: "Keep the computer awake while recording"
             checked: Backend.rules.inhibit_sleep
             onToggled: Backend.setRuleOption("inhibit_sleep", checked)
         }
@@ -136,12 +128,12 @@ KCM.SimpleKCM {
             Layout.preferredWidth: Kirigami.Units.gridUnit * 24
             visible: Backend.rules.inhibit_sleep
             type: Kirigami.MessageType.Warning
-            text: "The computer won't go to sleep by itself during a session. On a laptop this can empty the battery."
+            text: "The computer won't go to sleep by itself during a recording. On a laptop this can empty the battery. Takes effect from the next session."
         }
 
         Item { Kirigami.FormData.isSection: true }
         Hint {
-            text: "Settings on this page are shared across all panels and saved right away."
+            text: "Settings on this page apply right away, to all panels."
         }
     }
 }

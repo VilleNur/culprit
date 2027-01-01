@@ -1,6 +1,6 @@
 # Culprit
 
-**A quiet KDE Plasma 6 panel widget and CLI that sits completely idle until you start a monitoring session — then tracks which apps, OpenDeck plugins, and system services use your CPU, memory, GPU, and laptop battery over time, and catches what caused sudden spikes.**
+**A KDE Plasma 6 panel widget that finds out which app uses your processor, memory, graphics card and laptop battery, and what caused a sudden spike.** It records only when you turn it on. OpenDeck plugins and system services are listed separately, and everything also works in the terminal.
 
 > ## Made with AI
 > **The code, tests, icons, and documentation here were written with AI assistants** (Google Antigravity / Gemini, then Claude) based on Ville's design, testing, and feedback.
@@ -15,33 +15,48 @@
 
 ## What it does
 
-- **Zero overhead while idle.** Nothing runs in the background when Monitoring is `Off`. While recording, the collector takes about 2% of a single core with some 500 processes running, and shows its own usage in the list. Focus on a very large app costs more: see the limits below.
-- **Segmented persistent runs (`......!...!......`).** By default, sessions survive Plasma restarts and sleep, cleanly starting a new part after sleep or a Plasma restart so you can inspect either the whole run or any single part. (Switchable to widget-only lifetime in settings.)
-- **Strictly sleep-safe by default.** Never blocks sleep or screen lock; suspend gaps are detected via kernel boottime and excluded from averages and active battery drain. An explicitly locked, opt-in setting exists if you ever intentionally want to block sleep during a run.
-- **Smart process grouping & rolled-up System row.** Groups multi-process apps and helpers via systemd cgroups (`/proc/<pid>/cgroup`) and Proton/Wine `.exe` names, showing `Grouped processes` when you click an app. OS/desktop plumbing services roll up into one **System** row that highlights in red when a service inside it spikes or runs hot — click it to inspect individual system services sorted worst-first.
-- **OpenDeck plugins broken out individually.** Reads `manifest.json` from `~/.config/opendeck/plugins/*.sdPlugin/` and tracks each plugin (plus child processes spawned under OpenDeck) with its real name and icon — separately from OpenDeck itself.
-- **The answer in one sentence.** The top of the pop-up says which app stands out and why, such as "Web Browser stands out: 1 core full for 3 min", or "Nothing unusual".
-- **Marks for what is easy to miss:** *1 core full* (a part of the app runs as fast as one core can, which looks small in the total), *Memory growing* and *Always active* (hardly ever lets the processor rest, which costs battery on a laptop).
-- **Shortages of the whole computer.** A line appears when memory or graphics memory is nearly full, or programs wait for the disk, with the app that uses the most.
-- **One-row timer.** *Off*, *On* or *Set time*: type a clock time (`15:30`) or a length (`30m`, `2h`).
-- **Focus mode for optimization.** Focusing on 1–3 apps checks them faster (default `0.5 s` instead of `2 s`) and records deeper details: busiest threads, wake-ups of all threads, disk read/write, open file counts, and GPU engine splits (3D / video).
-- **Grouped worst-first spike catcher.** Groups spikes per app/plugin with the worst culprits first (click any culprit to inspect its individual timestamped spikes), or flip to chronological timeline view. *Clear* can be undone. One setting, *Spike sensitivity*, decides what counts: Low, Normal, High or your own limits. Reports live spikes as soon as the minimum duration is reached and updates peak/duration while they last. Catches both heavy bursts and sudden jumps from quiet apps.
-- **Desktop + Laptop aware.** Reads per-app GPU & memory from Linux DRM `fdinfo` on AMD (`amdgpu`), Intel `xe` (`drm-cycles-*` + shared GPU memory), and Intel `i915` without `sudo`. On laptops, records active battery drain (with sleep loss shown separately), average watts, and estimated per-app battery share based strictly on time spent on battery.
-- **History, Baseline comparison & trends.** Saves sessions of 30 seconds or longer, and shorter ones in which something stood out. Sessions in which something stood out are kept for 30 days and quiet ones for 2 (both can be changed); the ones you star or name are never deleted automatically. Comes with names, **Baseline** comparison against one or more runs, and trends for pinned and always focused apps, one line each: earlier runs on average → latest run.
-- **Quiet hover & inline controls.** Hovering over the panel icon shows nothing by default (configurable). Inline **Pin**, **Focus**, and **Ignore** buttons sit on every row. The pop-up remembers the view, sorting and spike list you used last. **Focus** and **Ignore** last for the current session; Ctrl+click keeps them for good. **Pin** always stays.
+**Recording**
 
-## What to expect & known limits
+- **Runs only when you turn it on:** *Off*, *On* or *Set time*, which takes a clock time (`15:30`) or a length (`30m`, `2h`). When it's off, nothing runs in the background.
+- **Goes on through sleep and Plasma restarts.** Each one starts a new part of the same session. Look at the whole session, one part or several. Time asleep isn't counted.
+- **Never blocks sleep,** unless you turn that on in the settings.
+
+**Finding the culprit**
+
+- **The answer in one sentence:** which app stands out and why, such as "Web Browser stands out: 1 core full for 3 min", or "Nothing unusual".
+- **Marks for what is easy to miss:** *1 core full* (part of the app runs as fast as one core can, which looks small in the total), *Memory growing* and *Always active* (hardly ever lets the processor rest, which uses battery on a laptop).
+- **Shortages:** a line appears when memory or graphics memory is nearly full, or programs wait for the disk, with the app that uses the most.
+- **Spikes:** both heavy use and sudden jumps of quiet apps, by app with the worst first, or in order of time. *Spike sensitivity* decides what counts: Low, Normal, High or your own limits. *Clear* can be undone.
+- **One row for each app,** with all its processes together, also for Windows games in Proton or Wine. Click it for all the numbers.
+- **One System row** for the services of the system and the desktop. It turns red when one of them stands out. Click it to see them, worst first.
+- **OpenDeck plugins one by one,** with their own names and icons.
+- **On a laptop:** battery used while awake and asleep, average watts, and an estimate of each app's share of the battery use.
+
+**Following an app**
+
+- **Pin** keeps an app at the top and follows it from session to session in Trends.
+- **Focus** checks an app more often (every 0.5 s instead of 2 s) and shows its busiest threads, open files, and 3D and video use.
+- **Ignore** hides an app and its spikes.
+- Focus and Ignore last for the session, or for good with Ctrl+click. Pin always stays.
+
+**History**
+
+- **Sessions of 30 seconds or longer are saved,** and shorter ones if something stood out. Those where something stood out are kept for 30 days and quiet ones for 2. Both times can be changed. The ones you star or name are never deleted automatically.
+- **Compare** sessions with a baseline, for example before and after an update.
+- **Trends:** one line for each pinned or always focused app, earlier sessions on average → the latest.
+
+## Limits
 
 - **Tested systems:** a desktop PC with Arch Linux (CachyOS), KDE Plasma 6 and an AMD RX 7000 graphics card. **Not tested on a real laptop yet:** battery, sleep and Intel graphics are only tested with made-up data. Other distributions and Plasma 6 versions may work, but haven't been tested.
 - **Own cost:** about 2% of one core normally, measured with some 500 processes at the default speed. With Focus it depends on the app: about 2% for a browser with 20 processes, 8% for an app with 70.
 - **Memory between exact readings:** the exact share of memory (PSS) is slow to read, so each process gets it when first seen, 5 seconds later and then once a minute (every 5 seconds with Focus). In between it is estimated.
 - **Graphics use can appear late:** an app that starts using the GPU later in its life is noticed within 30 seconds. Its use until then is counted, spread over that time.
-- **CPU % scale:** CPU percentages are of **all CPU cores combined** (`100%` = every core at 100%). On a 16-thread CPU, one pegged thread is ~6.2%, which is why the default sudden-jump threshold for quiet apps is `4.5%`.
+- **CPU % scale:** CPU percentages are of **all CPU cores combined** (`100%` = every core at 100%). On a CPU with 16 threads, one full thread is about 6%. That is why a sudden jump of a quiet app counts as a spike from 4.5%.
 - **KWin and root processes:** Culprit runs unprivileged as your own user. KWin's own GPU usage and root-owned system services' DRM `fdinfo` / disk I/O counters cannot be read without root, so those fields stay at 0 for them.
 - **GPU engine labels & integrated GPUs:** On AMD RX 7000 GPUs, hardware video decode is reported on the same engine counter as encode, so Culprit labels combined hardware video time as **video**. Integrated GPUs have no dedicated VRAM, so Culprit displays **Shared GPU mem** (GTT) instead.
-- **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). All threads are counted, every 10 seconds for apps without Focus. Sessions saved before this was so show none.
+- **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). All threads are counted, every 10 seconds for apps without Focus.
 - **The marks are estimates.** *1 core full*: a thread used at least 90% of a core for 10 seconds or more without a break. *Always active*: rests less than a tenth of the time, or 250 wake-ups a second or more. *Memory growing*: the lowest use of each 2 minutes has risen for at least 10 minutes, by 100 MB and a tenth or more. Memory counts as nearly full with under 8% available, graphics memory with under 5% (only AMD cards tell it).
-- **Short runs & reboots:** A run shorter than **30 seconds** is saved only if something stood out in it, or you star or name it in History. Persistent runs survive Plasma restarts and sleep, but do not resume automatically across a full reboot.
+- **Short sessions and shutdown:** A run shorter than **30 seconds** is saved only if something stood out in it, or you star or name it in History. A session ends when the computer is shut down, and doesn't go on after it. After a crash or a power cut it is saved without its last half a minute at most.
 - **English only.** This is a hobby project, not affiliated with KDE or OpenDeck.
 
 ## Requirements, install, and update
@@ -100,8 +115,8 @@ culprit plugins [--json]
 - `PARTS` are the parts of a session, **counted from 0**: one (`2`), several (`0,2`) or a range (`0-3`).
 - The `session-` rules last for the current session, or change a saved one with `--session`.
 - `restore-spikes` undoes the latest `clear-spikes` of the running session.
-- `rules set sensitivity low|normal|high` sets all five spike limits at once.
-- `rules prune` removes the apps not seen for `forget_inactive_days` days (default 30, `0` = never). It also happens by itself when a session ends. Apps with a Pin, Focus or Ignore rule always stay. Change the time with `culprit rules set forget_inactive_days 90`.
+- `rules set` changes a setting. Keys and defaults: `sensitivity normal` (`low`, `normal` or `high`; sets the five limits `cpu_spike_pct 30`, `gpu_spike_pct 40`, `anomaly_cpu_pct 4.5`, `anomaly_gpu_pct 12` and `spike_min_secs 2`), `normal_ms 2000`, `focus_ms 500`, `focus_only false`, `persistent true`, `inhibit_sleep false`, `notify_spikes false`, `retention_days 30`, `quiet_days 2`, `track_trends true`, `forget_inactive_days 30`. Days: `0` = always.
+- `rules prune` removes apps not seen for `forget_inactive_days` from the list of known apps, and `history prune` removes old sessions. Both also happen by themselves when a recording ends.
 
 ## Privacy
 

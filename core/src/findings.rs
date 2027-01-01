@@ -1,6 +1,6 @@
 //! Whether a finished session showed something worth keeping it longer for.
 
-use crate::model::{AppKind, AppMetrics, Resource, Rules, Session};
+use crate::model::{AppKind, AppMetrics, Resource, Rules, Session, compute_battery_shares};
 use crate::session::{fmt_bytes, told_shortages};
 
 /// Too short to tell what is normal.
@@ -16,7 +16,7 @@ pub fn finding(session: &Session, rules: &Rules) -> Option<String> {
     }
     let rules = rules.with_session(session);
     let apps = session.merged_apps();
-    let on_battery: f64 = apps.values().map(|a| a.on_battery_energy_weight).sum();
+    let shares = compute_battery_shares(&apps, &session.merged_battery());
     let hide_system = rules.ignored.contains("group:system");
 
     let worst = apps
@@ -24,12 +24,8 @@ pub fn finding(session: &Session, rules: &Rules) -> Option<String> {
         .filter(|(id, a)| {
             !rules.ignored.contains(*id) && !(hide_system && a.kind == AppKind::System)
         })
-        .filter_map(|(_, a)| {
-            let share = if on_battery > 0.0 {
-                a.on_battery_energy_weight / on_battery * 100.0
-            } else {
-                0.0
-            };
+        .filter_map(|(id, a)| {
+            let share = shares.get(id).copied().unwrap_or(0.0);
             let (score, text) = worst_reason(a, active, share)?;
             Some((score, format!("{}: {text}", a.name)))
         })

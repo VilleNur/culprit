@@ -65,7 +65,7 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: K.Units.smallSpacing
         C.Label {
-            text: Backend.isRecording ? "Recording now" : "Latest run, not saved"
+            text: Backend.isRecording ? "Recording now" : "Latest session, not saved"
             font.weight: Font.DemiBold
         }
         SessionRow {
@@ -88,7 +88,7 @@ ColumnLayout {
     K.InlineMessage {
         Layout.fillWidth: true
         visible: root.baselineId.length > 0 && !Backend.comparison
-        text: "Baseline set. Click Compare on one or more other sessions to compare against it."
+        text: "Baseline chosen. Click + Compare on the sessions to compare with it."
         actions: [
             K.Action {
                 text: "Clear"
@@ -148,9 +148,9 @@ ColumnLayout {
                     }
                 }
                 C.ToolButton {
-                    text: root.compareIncludeSystem ? "Apps" : "+System"
+                    text: root.compareIncludeSystem ? "Hide system" : "Show system"
                     onClicked: root.compareIncludeSystem = !root.compareIncludeSystem
-                    QQC2.ToolTip.text: root.compareIncludeSystem ? "Hide system services in comparison" : "Include system services in comparison"
+                    QQC2.ToolTip.text: "System services in the comparison"
                     QQC2.ToolTip.visible: hovered
                 }
                 C.ToolButton {
@@ -278,7 +278,7 @@ ColumnLayout {
             wrapMode: Text.WordWrap
             font: K.Theme.smallFont
             opacity: 0.72
-            text: "Processor time per hour and peak memory: earlier runs on average → latest run."
+            text: "Processor time per hour and peak memory: earlier sessions on average → the latest."
         }
         Repeater {
             model: root.showAllTrends ? root.trendLines : root.trendLines.slice(0, 10)

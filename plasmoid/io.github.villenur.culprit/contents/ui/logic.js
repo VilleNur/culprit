@@ -248,7 +248,7 @@ function ruleCommands(rule, how) {
 function ruleMessage(r) {
     if (!r) return "";
     if (r.rule === "focus") {
-        return r.how === "always" ? r.name + " is now always focused." : "Focusing on " + r.name + " for this session.";
+        return r.how === "always" ? r.name + " is now always focused, and pinned." : "Focusing on " + r.name + " for this session.";
     }
     return r.how === "always" ? r.name + " is now always ignored." : r.name + " is hidden for this session.";
 }
@@ -469,14 +469,28 @@ function currentSession(session, history, recording) {
 }
 
 function statusLine(session, recording) {
-    if (!session) return "Off · Idle (zero background load)";
-    if (!recording) return "Stopped · Showing the last session";
+    if (!session) return "Off: nothing runs in the background.";
+    if (!recording) return "Stopped. This is the last session.";
     return [session.label, session.inhibit_sleep ? "Blocking sleep" : ""].filter(Boolean).join(" · ");
 }
 
 function timerTip(session, recording) {
     if (!session) return "";
     return (recording ? "Recording since " : "Started ") + fmtDateShort(session.start_ts) + ". Time asleep isn't counted.";
+}
+
+// Choices for a settings list, with the value in use added if it isn't one of them (it can be set
+// to anything in the terminal). Otherwise the list would show another value as the chosen one.
+function withCurrent(options, key, value, unit) {
+    if (value === undefined || value === null || options.some(function(o) { return o[key] === value; })) return options;
+    var extra = { text: (key === "ms" ? value / 1000 : value) + " " + unit };
+    extra[key] = value;
+    return options.concat([extra]);
+}
+
+function indexOfValue(options, key, value) {
+    for (var i = 0; i < options.length; i++) if (options[i][key] === value) return i;
+    return -1;
 }
 
 function appSummaryLine(a, hasBattery) {
@@ -494,7 +508,7 @@ function appSummaryLine(a, hasBattery) {
         parts.push(fmtBytes(a.gtt_peak_bytes) + " shared GPU");
     }
     if (hasBattery && (a.battery_impact_pct || 0) >= 1.0) {
-        parts.push("~" + Math.round(a.battery_impact_pct) + "% bat");
+        parts.push("~" + Math.round(a.battery_impact_pct) + "% battery");
     }
     return parts.join(" · ");
 }
@@ -750,7 +764,7 @@ function trendLines(points) {
             // Small differences are noise.
             if (Math.abs(t.now - was) >= Math.max(2, was * 0.15)) t.change = t.now > was ? 1 : -1;
         }
-        t.text = cpu + " s/hour · " + ram + " · " + t.runs.length + (t.runs.length === 1 ? " run" : " runs");
+        t.text = cpu + " s/hour · " + ram + " · " + t.runs.length + (t.runs.length === 1 ? " session" : " sessions");
         t.details = t.runs.slice(-6).reverse().map(function(p) {
             return (p.session_label || fmtDateShort(p.ts)) + ": " + num(p.cpu_secs_per_hour || 0) + " s/hour · "
                 + fmtBytes(p.ram_peak_bytes || 0)
