@@ -30,7 +30,7 @@ for c in cargo kpackagetool6 install; do
 done
 
 echo "Building culprit (release)..."
-(cd "$root/core" && cargo build --release)
+(cd "$root/core" && cargo build --release --locked --target-dir target)
 
 bin_src="$root/core/target/release/culprit"
 [[ -x "$bin_src" ]] || { echo "install.sh: built binary not found at $bin_src" >&2; exit 1; }

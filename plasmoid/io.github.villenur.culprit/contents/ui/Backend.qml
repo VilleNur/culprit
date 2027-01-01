@@ -166,7 +166,7 @@ QtObject {
 
     function runTagged(tag, cmdLine) {
         seq = (seq + 1) % 1000000
-        exec.connectSource("export PATH=\"$HOME/.local/bin:$PATH\"; " + cmdLine + " #" + tag + ":" + seq)
+        exec.connectSource("export PATH=\"${XDG_BIN_HOME:+$XDG_BIN_HOME:}$HOME/.local/bin:$PATH\"; " + cmdLine + " #" + tag + ":" + seq)
     }
 
     function refresh() {

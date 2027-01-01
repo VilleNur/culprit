@@ -793,7 +793,7 @@ fn the_always_active_mark_does_not_flicker_near_its_limit() {
 fn the_same_behaviour_gets_the_same_mark_in_every_part() {
     // (name, rate in the first part, rate at the start and the rest of the second, marks)
     for (name, first, peak, rest, marks) in [
-        ("near", 244, 262, 244, [false, false]), // Upkeep on a laptop
+        ("near", 244, 262, 244, [false, false]), // as measured on a laptop
         ("kept", 260, 230, 230, [true, true]),
         ("risen", 20, 400, 400, [false, true]),
         ("ended", 400, 20, 20, [true, false]),

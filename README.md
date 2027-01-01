@@ -25,7 +25,7 @@
 
 - **The answer in one sentence:** which app stands out and why, such as "Web Browser stands out: 1 core full for 3 min", or "Nothing unusual".
 - **Marks for what is easy to miss:** *1 core full* (part of the app runs as fast as one core can, which looks small in the total), *Memory growing* and *Always active* (hardly ever lets the processor rest, which uses battery on a laptop).
-- **Shortages:** a line appears when memory or graphics memory is nearly full, or programs wait for the disk, with the app that uses the most. For the disk, only an app that reads or writes at least 1 MB a second then.
+- **Shortages:** a line appears when memory or graphics memory is nearly full, or programs wait for the disk, with the app that uses the most. For the disk, an app is named only if it read or wrote at least 1 MB a second meanwhile.
 - **Spikes:** both heavy use and sudden jumps of quiet apps, by app with the worst first, or in order of time. *Spike sensitivity* decides what counts: Low, Normal, High or your own limits. *Clear* can be undone.
 - **One row for each app,** with all its processes together, also for Windows games in Proton or Wine. Click it for all the numbers.
 - **One System row** for the services of the system and the desktop. It turns red when one of them stands out. Click it to see them, worst first.
@@ -97,6 +97,8 @@ Add `--purge` to also delete `~/.local/state/culprit` (rules, saved sessions, an
 ```
 
 ## Terminal commands
+
+`culprit` is installed in `~/.local/bin`. If the terminal doesn't find it, add that folder to your `PATH`. The widget finds it either way.
 
 ```text
 culprit status [--session ID] [--segment PARTS] [--ui-open] [--json]

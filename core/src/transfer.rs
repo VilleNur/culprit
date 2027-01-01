@@ -140,9 +140,11 @@ fn redact(v: &mut Value, key: &str, private: &Redactions) {
     }
 }
 
+/// No control characters, and no `<`: a name must never be shown as a picture from the web.
 fn clean_text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
+        .map(|c| if c == '<' { '‹' } else { c })
         .take(MAX_TEXT)
         .collect()
 }
@@ -297,7 +299,7 @@ mod tests {
         let app = s.segments[0].apps.get_mut("app:x").unwrap();
         app.name = format!("\u{1b}]0;x\u{7}{}", "n".repeat(5000));
         app.icon = "https://example.org/x.png".into();
-        s.label = "a\nb".into();
+        s.label = "a\nb<img src='http://example.org/x.png'>".into();
         let file = st.sessions_dir().join("../in.json");
         let text = obj([
             ("culprit_session", Value::Num(1.0)),
@@ -306,7 +308,7 @@ mod tests {
         fs::write(&file, text.to_json_string()).unwrap();
 
         let got = st.load_session(&import(&st, &file).unwrap()).unwrap();
-        assert_eq!(got.label, "ab");
+        assert_eq!(got.label, "ab‹img src='http://example.org/x.png'>");
         let app = &got.segments[0].apps["app:x"];
         assert_eq!(app.icon, "");
         assert_eq!(app.name.chars().count(), 300);

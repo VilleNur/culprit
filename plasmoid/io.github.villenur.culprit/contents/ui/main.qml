@@ -217,6 +217,7 @@ PlasmoidItem {
     }
     toolTipMainText: hoverBody.length > 0 ? "Culprit" : ""
     toolTipSubText: hoverBody
+    toolTipTextFormat: Text.PlainText
 
     Component.onCompleted: {
         Backend.instances += 1
@@ -356,6 +357,7 @@ PlasmoidItem {
                     text: root.showHistory
                         ? "History & Compare"
                         : (Backend.viewingHistory ? (Backend.session?.label || "Saved session") : "Culprit")
+                    textFormat: Text.PlainText
                     level: 3
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -850,6 +852,7 @@ PlasmoidItem {
                                     Layout.fillWidth: true
                                     font: K.Theme.smallFont
                                     wrapMode: Text.Wrap
+                                    textFormat: Text.PlainText
                                     text: Logic.fmtClockSec(modelData.ts) + " · " + modelData.app_name
                                         + " · " + modelData.metric.toUpperCase() + " " + Math.round(modelData.peak_value) + "%"
                                         + " (" + Math.round(modelData.duration_secs) + " s"
@@ -898,11 +901,13 @@ PlasmoidItem {
                             }
                             Item { Layout.fillWidth: true }
 
+                            // Sizes of our own: Plasma's depend on themselves and fill the log with warnings.
                             C.ComboBox {
                                 model: ["Grouped", "Individual", "Pinned", "Focused", "OpenDeck", "System"]
                                 currentIndex: root.filterIdx
                                 onActivated: { root.cfg.lastView = currentIndex; root.showMoreApps = false }
-                                Layout.preferredWidth: K.Units.gridUnit * 6
+                                implicitWidth: K.Units.gridUnit * 6
+                                implicitHeight: implicitContentHeight + topPadding + bottomPadding
                             }
 
                             C.ComboBox {
@@ -913,7 +918,8 @@ PlasmoidItem {
                                 // The list grows once a battery is found, which would lose the choice.
                                 onModelChanged: currentIndex = Qt.binding(() => inUse)
                                 onActivated: index => root.cfg.lastSort = model[index].sort
-                                Layout.preferredWidth: K.Units.gridUnit * 6
+                                implicitWidth: K.Units.gridUnit * 6
+                                implicitHeight: implicitContentHeight + topPadding + bottomPadding
                             }
                         }
 

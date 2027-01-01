@@ -389,6 +389,7 @@ ColumnLayout {
                 wrapMode: Text.Wrap
                 font: K.Theme.smallFont
                 opacity: 0.78
+                textFormat: Text.PlainText
                 text: "Grouped processes: " + ch.join(", ")
             }
 
@@ -399,6 +400,7 @@ ColumnLayout {
                 wrapMode: Text.Wrap
                 font: K.Theme.smallFont
                 color: K.Theme.positiveTextColor
+                textFormat: Text.PlainText
                 text: {
                     let lines = []
                     if (root.app.fd_last !== null && root.app.fd_last !== undefined) {
