@@ -210,6 +210,7 @@ pub fn parse(input: &str) -> Result<Value, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -219,9 +220,14 @@ pub fn parse(input: &str) -> Result<Value, String> {
     Ok(val)
 }
 
+/// Culprit's own files are less than ten levels deep. Without a limit, a hostile one could use up
+/// the stack.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -251,8 +257,19 @@ impl<'a> Parser<'a> {
             Some(b't') => self.expect_lit(b"true", Value::Bool(true)),
             Some(b'f') => self.expect_lit(b"false", Value::Bool(false)),
             Some(b'"') => self.parse_string().map(Value::Str),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(open @ (b'[' | b'{')) => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err("too many levels".to_string());
+                }
+                let val = if open == b'[' {
+                    self.parse_array()
+                } else {
+                    self.parse_object()
+                };
+                self.depth -= 1;
+                val
+            }
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             Some(c) => Err(format!("unexpected byte '{}' at {}", c as char, self.pos)),
             None => Err("unexpected end of JSON".to_string()),

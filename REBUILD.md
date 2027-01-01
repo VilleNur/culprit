@@ -64,6 +64,8 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | Words: *recording* is the act, *session* what it makes, *part* a piece of it | The texts mixed run, session and monitoring |
 | *Compare* on each session, always oldest → newer | *Baseline* and *+ Compare* needed a tooltip to understand. The order of clicks doesn't matter. The `compare` command still takes the first one as the base |
 | In a comparison, an app that wasn't running shows "–" and comes after the others | It showed a green "-100%", as if it had got better |
+| *Export* in an opened session, *Import* in History (`transfer.rs`) | For comparing two computers. A sixth button on every History row left too little room for the text. An imported session arrives starred, is marked *imported*, gets `-imported` after its ID and never goes into trends or the counts for *new* |
+| No green or red between different computers, and a note about percentages | The same work is another percentage on another processor |
 | No sorting by CPU time | It gave the same order as CPU %: both are divided by the same session time. The number 1 in saved settings now means CPU |
 | No setting for checking only focused apps (`focus_only`) | It saved little and hid the real culprit. Between the full scans only focused apps are checked anyway |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
@@ -77,6 +79,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 - `core/src/desktop.rs` — `.desktop` resolution, systemd cgroup parsing, Proton `.exe` extraction, structural System classification
 - `core/src/sensors.rs` — Injectable `/proc` & `/sys` reader (CPU, cached PSS/RSS, AMD/i915/xe DRM `fdinfo`, I/O, wake-ups of all threads, shortages, focused threads/FDs, laptop battery, `plasmashell` PID, `ppid` OpenDeck ancestry)
 - `core/src/session.rs` — Persistent per-process baselines, `xe` cycle deltas, live spike tracker, segment cutting, multi-session comparison, trends, redacted reports
+- `core/src/transfer.rs` — Export and import of a session, with the checks for a file from elsewhere
 - `core/src/storage.rs` — Atomic `0700`/`0600` persistence under `~/.local/state/culprit/`, POSIX `flock` locking, `ctl/` queue, `seen.json`, UI heartbeat, history pruning
 - `core/src/measure_tests.rs` — tests of the whole chain with a made-up `/proc`: one for each measuring error found so far
 - `core/src/collector.rs` — Exclusive-locked adaptive sampling daemon loop, child reaping for `notify-send`, `PR_SET_PDEATHSIG` sleep inhibitor, adaptive `active.json` flushing

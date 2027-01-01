@@ -583,6 +583,7 @@ mod tests {
             end_ts,
             until_ts: 0,
             has_battery: false,
+            imported: false,
             cpu_threads: 0,
             session_focused: std::collections::BTreeSet::new(),
             session_ignored: std::collections::BTreeSet::new(),

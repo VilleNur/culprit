@@ -33,6 +33,7 @@ fn session() -> Session {
         end_ts: 1000,
         until_ts: 0,
         has_battery: false,
+        imported: false,
         cpu_threads: 0,
         session_focused: BTreeSet::new(),
         session_ignored: BTreeSet::new(),

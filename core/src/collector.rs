@@ -266,6 +266,7 @@ pub fn run_collector(
         end_ts: now,
         until_ts,
         has_battery: reader.has_battery(),
+        imported: false,
         cpu_threads: 0,
         session_focused: std::collections::BTreeSet::new(),
         session_ignored: std::collections::BTreeSet::new(),

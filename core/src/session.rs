@@ -1215,6 +1215,7 @@ pub fn compare_sessions_multi(base: &Session, targets: &[&Session]) -> Value {
         obj([
             ("id", Value::Str(s.id.clone())),
             ("label", Value::Str(s.label.clone())),
+            ("imported", Value::Bool(s.imported)),
             ("start_ts", Value::Num(s.start_ts as f64)),
             ("active_secs", Value::Num(round1(secs))),
             ("segment_count", Value::Num(s.segments.len() as f64)),
@@ -1392,6 +1393,35 @@ fn pct_change_clean(before: f64, after: f64, min_base: f64) -> Option<f64> {
     Some(((after - before) / before) * 100.0)
 }
 
+/// The user name, host name and home folder, which don't belong in anything that is passed on.
+pub struct Redactions(Vec<(String, &'static str)>);
+
+impl Redactions {
+    pub fn of_this_computer() -> Self {
+        let user = env::var("USER").or_else(|_| env::var("LOGNAME")).ok();
+        let host = fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| fs::read_to_string("/etc/hostname"))
+            .ok();
+        let home = env::var("HOME").ok();
+        Self::new(user.as_deref(), host.as_deref(), home.as_deref())
+    }
+
+    pub fn new(user: Option<&str>, host: Option<&str>, home: Option<&str>) -> Self {
+        let mut all: Vec<_> = [(home, "~"), (host, "<host>"), (user, "<user>")]
+            .into_iter()
+            .filter_map(|(text, shown)| Some((text?.trim().to_string(), shown)))
+            .filter(|(text, _)| text.len() >= 3)
+            .collect();
+        // Longest first, so `/home/alice` or `alice-desktop` match before `alice`.
+        all.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        Self(all)
+    }
+
+    pub fn scrub(&self, s: &str) -> String {
+        scrub_case_insensitive(s, &self.0)
+    }
+}
+
 /// Produce a plain-text report with local username, hostname, and home path redacted.
 /// Users should still review the report before sharing publicly.
 pub fn format_report(
@@ -1399,54 +1429,17 @@ pub fn format_report(
     rules: &Rules,
     segment_indices: Option<&[usize]>,
 ) -> String {
-    let user = env::var("USER")
-        .ok()
-        .or_else(|| env::var("LOGNAME").ok())
-        .filter(|s| !s.is_empty());
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .or_else(|_| fs::read_to_string("/etc/hostname"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
-    format_report_with_redactions(
-        session,
-        rules,
-        segment_indices,
-        user.as_deref(),
-        host.as_deref(),
-        home.as_deref(),
-    )
+    let here = Redactions::of_this_computer();
+    format_report_with_redactions(session, rules, segment_indices, &here)
 }
 
 pub fn format_report_with_redactions(
     session: &Session,
     rules: &Rules,
     segment_indices: Option<&[usize]>,
-    user: Option<&str>,
-    host: Option<&str>,
-    home: Option<&str>,
+    redactions: &Redactions,
 ) -> String {
-    let mut redactions: Vec<(String, &'static str)> = Vec::new();
-    if let Some(h) = home
-        && h.len() >= 3
-    {
-        redactions.push((h.to_string(), "~"));
-    }
-    if let Some(h) = host
-        && h.len() >= 3
-    {
-        redactions.push((h.to_string(), "<host>"));
-    }
-    if let Some(u) = user
-        && u.len() >= 3
-    {
-        redactions.push((u.to_string(), "<user>"));
-    }
-    // Longest needles first so `/home/alice` or `alice-desktop` match before `alice`.
-    redactions.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-
-    let scrub = |s: &str| scrub_case_insensitive(s, &redactions);
+    let scrub = |s: &str| redactions.scrub(s);
 
     let mut out = String::new();
     let title = if session.label.is_empty() {
@@ -1782,6 +1775,7 @@ mod tests {
             end_ts: 1000,
             until_ts: 0,
             has_battery: false,
+            imported: false,
             cpu_threads: 0,
             session_focused: std::collections::BTreeSet::new(),
             session_ignored: std::collections::BTreeSet::new(),
@@ -2337,9 +2331,7 @@ mod tests {
             &s,
             &rules,
             None,
-            Some("alice"),
-            Some("alice-desktop"),
-            Some("/home/alice"),
+            &Redactions::new(Some("alice"), Some("alice-desktop"), Some("/home/alice")),
         );
         assert!(
             !txt.to_lowercase().contains("alice"),
@@ -2365,6 +2357,7 @@ mod tests {
             end_ts: 4600,
             until_ts: 0,
             has_battery: true,
+            imported: false,
             cpu_threads: 0,
             session_focused: std::collections::BTreeSet::new(),
             session_ignored: std::collections::BTreeSet::new(),

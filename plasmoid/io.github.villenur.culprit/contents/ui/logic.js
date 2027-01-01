@@ -481,6 +481,24 @@ function currentSession(session, history, recording) {
     return !saved && (session.active_secs || 0) < 30 ? session : null;
 }
 
+// file:///home/me/My%20file.json → /home/me/My file.json. "" when it isn't a file on this computer.
+function filePath(url) {
+    var s = String(url || "");
+    return s.indexOf("file:///") === 0 ? decodeURIComponent(s.slice(7)) : "";
+}
+
+// A name for the exported file: without characters that other systems don't allow.
+function exportName(session) {
+    var label = String(session && session.label || "").replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").trim().slice(0, 60);
+    return "culprit-" + (label || (session && session.id) || "session").replace(/ +/g, "-") + ".json";
+}
+
+// Some of the compared sessions are from another computer, whose processor may be faster or slower.
+function differentComputers(comparison) {
+    var all = comparison && comparison.baseline ? [comparison.baseline].concat(comparison.targets || []) : [];
+    return all.some(function(s) { return !!s.imported !== !!all[0].imported; });
+}
+
 // The sessions to compare, oldest first, whatever the order they were clicked in.
 function compareOrder(ids, history) {
     var at = {};

@@ -36,6 +36,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: Logic.fmtDuration(root.meta.active_secs)
                     + " · " + root.meta.segment_count + (root.meta.segment_count === 1 ? " part" : " parts")
+                    + (root.meta.imported ? " · imported" : "")
                     + (root.meta.finding === null ? " · Nothing unusual" : "")
                     + (root.meta.avg_watts != null ? (" · " + root.meta.avg_watts + " W") : "")
                 wrapMode: Text.WordWrap
@@ -136,7 +137,7 @@ ColumnLayout {
         C.TextField {
             id: lblField
             Layout.fillWidth: true
-            placeholderText: "e.g. MyApp v2.0"
+            placeholderText: root.meta.imported ? "e.g. Laptop, on battery" : "e.g. MyApp v2.0"
             Component.onCompleted: text = root.meta.label || ""
             Keys.onEscapePressed: root.view.editingLabelId = ""
             onAccepted: {

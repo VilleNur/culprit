@@ -24,6 +24,13 @@ ColumnLayout {
     readonly property var savedSessions: Backend.history.filter(h => h.id !== root.currentId)
     readonly property var trendLines: Logic.trendLines(Backend.trends)
     signal openSession(string sessionId)
+    signal importWanted()
+    readonly property bool differentComputers: Logic.differentComputers(Backend.comparison)
+
+    Connections {
+        target: Backend
+        function onSessionImported(id) { root.editingLabelId = id }
+    }
 
     function sessionTitle(meta) {
         if (!meta) return ""
@@ -77,6 +84,13 @@ ColumnLayout {
             font.weight: Font.DemiBold
             Layout.fillWidth: true
         }
+        C.ToolButton {
+            text: "Import"
+            icon.name: "document-import-symbolic"
+            onClicked: root.importWanted()
+            QQC2.ToolTip.text: "Add a session from another computer. To export one, open it first."
+            QQC2.ToolTip.visible: hovered
+        }
     }
 
     K.InlineMessage {
@@ -120,6 +134,7 @@ ColumnLayout {
                             const tNames = ts.map(t => root.sessionTitle(t)).join(", ")
                             return root.sessionTitle(b) + " → " + tNames
                         }
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
                     }
@@ -157,6 +172,15 @@ ColumnLayout {
             }
 
             C.Label {
+                visible: root.differentComputers
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                font: K.Theme.smallFont
+                color: K.Theme.neutralTextColor
+                text: "From different computers. The same work is a different percentage on another processor, so compare wake-ups and memory first."
+            }
+
+            C.Label {
                 visible: root.comparedApps.some(a => !Logic.ranInAll(a))
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
@@ -191,7 +215,7 @@ ColumnLayout {
                         // Headline CPU summary (2 sessions: before → after; 3+ sessions: series)
                         C.Label {
                             readonly property var ch: crow.modelData.cpu_change_pct
-                            readonly property bool comparable: Logic.ranInAll(crow.modelData)
+                            readonly property bool comparable: Logic.ranInAll(crow.modelData) && !root.differentComputers
                             text: "CPU " + Logic.series(crow.modelData,
                                     [crow.modelData.base_cpu_avg_pct].concat(crow.targets.map(t => t.cpu_avg_pct)), v => v.toFixed(1) + "%")
                                 + (crow.multi || !comparable ? "" : root.fmtPctDelta(ch))

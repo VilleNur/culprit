@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as K
 import org.kde.plasma.plasmoid
@@ -193,7 +194,8 @@ PlasmoidItem {
         ? Core.Types.NeedsAttentionStatus
         : Core.Types.ActiveStatus
     Plasmoid.icon: "utilities-system-monitor-symbolic"
-    hideOnWindowDeactivate: !root.pinnedPopup
+    // A file window takes the focus, which would close the pop-up.
+    hideOnWindowDeactivate: !root.pinnedPopup && !exportDialog.visible && !importDialog.visible
 
     // Hover shows NOTHING by default (hoverMode === 0), and also stays hidden whenever
     // the chosen hover mode has nothing meaningful to show (e.g., no pinned apps and no spikes).
@@ -240,6 +242,31 @@ PlasmoidItem {
         Backend.instances = Math.max(0, Backend.instances - 1)
         if (Backend.instances === 0 && Backend.running && Backend.session && !Backend.session.persistent) {
             Backend.stop()
+        }
+    }
+
+    FileDialog {
+        id: exportDialog
+        property string sessionId
+        title: "Export Session"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: ["Culprit sessions (*.json)"]
+        onAccepted: {
+            const file = Logic.filePath(selectedFile)
+            if (file) Backend.exportSession(sessionId, file)
+            else Backend.showActionError("Choose a folder on this computer.")
+        }
+    }
+    FileDialog {
+        id: importDialog
+        title: "Import Session"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Culprit sessions (*.json)"]
+        onAccepted: {
+            const file = Logic.filePath(selectedFile)
+            if (file) Backend.importSession(file)
+            else Backend.showActionError("Choose a file on this computer.")
         }
     }
 
@@ -422,12 +449,28 @@ PlasmoidItem {
                     text: Backend.actionError
                 }
 
+                K.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: Backend.actionNotice.length > 0
+                    type: K.MessageType.Positive
+                    text: Backend.actionNotice
+                }
+
                 // Banner when viewing an older session opened from History
                 K.InlineMessage {
                     Layout.fillWidth: true
                     visible: !root.showHistory && Backend.viewingHistory
                     text: "Saved session from " + Logic.fmtDateShort(Backend.session?.start_ts || 0)
                     actions: [
+                        K.Action {
+                            text: "Export"
+                            tooltip: "Save it as a file, to compare it on another computer"
+                            onTriggered: {
+                                exportDialog.sessionId = Backend.viewedSessionId
+                                exportDialog.selectedFile = exportDialog.currentFolder + "/" + encodeURIComponent(Logic.exportName(Backend.session))
+                                exportDialog.open()
+                            }
+                        },
                         K.Action {
                             text: "Close"
                             onTriggered: Backend.exitInspect()
@@ -442,6 +485,7 @@ PlasmoidItem {
                         root.showHistory = false
                         Backend.inspectSession(id)
                     }
+                    onImportWanted: importDialog.open()
                 }
 
                 ColumnLayout {

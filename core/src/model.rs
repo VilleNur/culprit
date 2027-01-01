@@ -1034,6 +1034,8 @@ pub struct Session {
     pub end_ts: u64,
     pub until_ts: u64, // 0 = open-ended
     pub has_battery: bool,
+    /// From a file, made on another computer.
+    pub imported: bool,
     /// Logical cores of the processor. 0 when unknown (sessions of the first versions).
     pub cpu_threads: u32,
     /// Session-only Focus/Ignore rules (never persist into future sessions).
@@ -1216,6 +1218,7 @@ impl Session {
             ("end_ts", Value::Num(self.end_ts as f64)),
             ("until_ts", Value::Num(self.until_ts as f64)),
             ("has_battery", Value::Bool(self.has_battery)),
+            ("imported", Value::Bool(self.imported)),
             ("cpu_threads", Value::Num(f64::from(self.cpu_threads))),
             (
                 "session_focused",
@@ -1282,6 +1285,7 @@ impl Session {
             start_ts: v.get("start_ts").and_then(Value::as_u64).unwrap_or(0),
             end_ts: v.get("end_ts").and_then(Value::as_u64).unwrap_or(0),
             until_ts: v.get("until_ts").and_then(Value::as_u64).unwrap_or(0),
+            imported: v.get("imported").and_then(Value::as_bool).unwrap_or(false),
             has_battery: v
                 .get("has_battery")
                 .and_then(Value::as_bool)

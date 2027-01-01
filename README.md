@@ -43,6 +43,7 @@
 
 - **Sessions of 30 seconds or longer are saved,** and shorter ones if something stood out. Those where something stood out are kept for 30 days and quiet ones for 2. Both times can be changed. The ones you star or name are never deleted automatically.
 - **Compare** two or more sessions, for example before and after an update. The oldest comes first.
+- **Move a session to another computer:** open it in History and click *Export*, then *Import* the file in History there. Processor percentages can't be compared directly between two processors, but wake-ups and memory can.
 - **Trends:** one line for each pinned or always focused app, earlier sessions on average → the latest.
 
 ## Limits
@@ -123,12 +124,12 @@ culprit plugins [--json]
 Culprit has no network access and sends nothing anywhere. Local state stays on your computer with permissions `0700` / `0600` under `~/.local/state/culprit/`:
 
 - `rules.json` — pinned, focused, and ignored app IDs and monitoring settings
-- `seen.json` — the ID, name, kind, and last-seen time of each app found during monitoring (removed after 30 days without the app, changeable)
+- `seen.json` — the ID, name, kind, and last-seen time of each app found during monitoring and in how many sessions it was always active (removed after 30 days without the app, changeable)
 - `active.json` — current or most recent session summary
 - `sessions/*.json` — saved session summaries (deleted after the times chosen in the settings, unless starred or named)
 - `trends.json` — compact per-session summary points for pinned and focused apps
 
-*Copy report* redacts your username, hostname, and home path from the text, but app names, OpenDeck plugin names, and session labels remain — review reports before sharing them publicly. See [SECURITY.md](SECURITY.md) for more details.
+*Copy report* redacts your username, hostname, and home path from the text, but app names, OpenDeck plugin names, and session labels remain — review reports before sharing them publicly. *Export* writes the whole session to a file you choose: names of apps, processes and threads, and the session's name, but no paths. Your username and hostname are replaced, as in a report. See [SECURITY.md](SECURITY.md) for more details.
 
 ## Found a bug?
 

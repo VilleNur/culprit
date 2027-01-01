@@ -13,6 +13,7 @@ QtObject {
     property bool hasBattery: false
     property string error: ""
     property string actionError: "" // why the latest click failed, shown for a while
+    property string actionNotice: "" // or what it did, when that isn't visible otherwise
     property var selectedSegments: [] // [] = whole session, [0, 2, ...] = selected parts
     property string viewedSessionId: "" // empty = active/live session
 
@@ -92,6 +93,15 @@ QtObject {
                 }
                 backend.lastReport = data.stdout
                 backend.reportReady(backend.lastReport)
+            } else if (source.indexOf("#export:") >= 0) {
+                if (exitCode !== 0) backend.showActionError(err)
+                else backend.showActionNotice("Exported. Copy the file to the other computer and import it in History there.")
+            } else if (source.indexOf("#import:") >= 0) {
+                if (exitCode !== 0) { backend.showActionError(err); return }
+                backend.showActionNotice("Imported. Give it a name that tells which computer it is from.")
+                backend.sessionImported(out)
+                backend.loadHistory()
+                backend.refresh()
             } else if (source.indexOf("#action:") >= 0) {
                 if (exitCode !== 0) backend.showActionError(err)
                 refreshSoon.restart()
@@ -104,6 +114,7 @@ QtObject {
     }
 
     signal reportReady(string text)
+    signal sessionImported(string id)
 
     // Poll every 2 s while a popup is open AND recording, or every 5 s while recording in background.
     // Stopped completely when idle and closed (0% background overhead).
@@ -130,11 +141,18 @@ QtObject {
     property bool reloadHistory: false
     property Timer actionErrorTimer: Timer {
         interval: 10000
-        onTriggered: backend.actionError = ""
+        onTriggered: { backend.actionError = ""; backend.actionNotice = "" }
     }
 
     function showActionError(text) {
+        actionNotice = ""
         actionError = String(text || "That didn't work.").replace(/^culprit: /, "")
+        actionErrorTimer.restart()
+    }
+
+    function showActionNotice(text) {
+        actionError = ""
+        actionNotice = text
         actionErrorTimer.restart()
     }
 
@@ -214,6 +232,12 @@ QtObject {
     function labelSession(id, text) {
         runTagged("history-action", bin + " history label " + Logic.shellQuote(id) + " " + Logic.shellQuote(text))
     }
+
+    function exportSession(id, file) {
+        runTagged("export", bin + " history export " + Logic.shellQuote(id) + " " + Logic.shellQuote(file))
+    }
+
+    function importSession(file) { runTagged("import", bin + " history import " + Logic.shellQuote(file)) }
 
     function deleteSession(id) {
         if (viewedSessionId === id) viewedSessionId = ""

@@ -11,6 +11,7 @@ mod opendeck;
 mod sensors;
 mod session;
 mod storage;
+mod transfer;
 
 use std::env;
 use std::path::Path;
@@ -75,6 +76,7 @@ USAGE:
   culprit rules session-focus <ID> | session-unfocus <ID> | session-ignore <ID> | session-unignore <ID> [--session <ID>]
   culprit rules set <KEY> <VALUE>
   culprit history list | show <ID> | keep <ID> | unkeep <ID> | label <ID> <TEXT> | delete <ID> | prune [--json]
+  culprit history export <ID> <FILE> | import <FILE>
   culprit compare <BASE_ID> <ID1> [ID2 ...] [--json]
   culprit trends [--app <ID>] [--json]
   culprit report [--session <ID>] [--segment <PARTS>]
@@ -757,6 +759,7 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
                             ("id", Value::Str(s.id.clone())),
                             ("label", Value::Str(s.label.clone())),
                             ("keep", Value::Bool(s.keep)),
+                            ("imported", Value::Bool(s.imported)),
                             ("start_ts", Value::Num(s.start_ts as f64)),
                             ("end_ts", Value::Num(s.end_ts as f64)),
                             ("active_secs", Value::Num(round1(s.active_secs()))),
@@ -853,6 +856,17 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
         "delete" => {
             let id = args.get(1).ok_or("usage: culprit history delete <ID>")?;
             store.delete_history(id)
+        }
+        "export" => {
+            let (Some(id), Some(file)) = (args.get(1), args.get(2)) else {
+                return Err("usage: culprit history export <ID> <FILE>".into());
+            };
+            transfer::export(store, id, Path::new(file))
+        }
+        "import" => {
+            let file = args.get(1).ok_or("usage: culprit history import <FILE>")?;
+            println!("{}", transfer::import(store, Path::new(file))?);
+            Ok(())
         }
         "prune" => {
             let rules = store.load_rules();

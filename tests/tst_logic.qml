@@ -401,4 +401,20 @@ TestCase {
         verify(mark(true).tip.indexOf("earlier sessions") > 0)
         verify(mark(false).tip.indexOf("earlier sessions") < 0)
     }
+
+    function test_export_and_import_helpers() {
+        compare(Logic.filePath("file:///home/me/My%20file%20%C3%A4.json"), "/home/me/My file ä.json")
+        compare(Logic.filePath("https://example.org/x.json"), "")
+        compare(Logic.filePath("file://server/share/x.json"), "")
+        compare(Logic.filePath(undefined), "")
+        compare(Logic.exportName({ id: "20260101-120000", label: "" }), "culprit-20260101-120000.json")
+        compare(Logic.exportName({ id: "a", label: "Läppäri: akku/2" }), "culprit-Läppäri-akku2.json")
+        compare(Logic.exportName(null), "culprit-session.json")
+        const own = { imported: false }, other = { imported: true }
+        compare(Logic.differentComputers({ baseline: own, targets: [own, other] }), true)
+        compare(Logic.differentComputers({ baseline: other, targets: [own] }), true)
+        compare(Logic.differentComputers({ baseline: own, targets: [own] }), false)
+        compare(Logic.differentComputers({ baseline: other, targets: [other] }), false)
+        compare(Logic.differentComputers(null), false)
+    }
 }
