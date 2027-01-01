@@ -27,7 +27,7 @@
 - **Focus mode for optimization.** Focusing on 1–3 apps checks them faster (default `0.5 s` instead of `2 s`) and records deeper details: busiest threads, wake-ups of all threads, disk read/write, open file counts, and GPU engine splits (3D / video).
 - **Grouped worst-first spike catcher.** Groups spikes per app/plugin with the worst culprits first (click any culprit to inspect its individual timestamped spikes), or flip to chronological timeline view. *Clear* can be undone. One setting, *Spike sensitivity*, decides what counts: Low, Normal, High or your own limits. Reports live spikes as soon as the minimum duration is reached and updates peak/duration while they last. Catches both heavy bursts and sudden jumps from quiet apps.
 - **Desktop + Laptop aware.** Reads per-app GPU & memory from Linux DRM `fdinfo` on AMD (`amdgpu`), Intel `xe` (`drm-cycles-*` + shared GPU memory), and Intel `i915` without `sudo`. On laptops, records active battery drain (with sleep loss shown separately), average watts, and estimated per-app battery share based strictly on time spent on battery.
-- **History, Baseline comparison & trends.** Auto-saves sessions of 30 seconds or longer (or shorter ones you star or name in History), with configurable retention (default 1 week), labels, **Baseline** comparison against one or more runs, and trends for pinned and always focused apps, one line each: earlier runs on average → latest run.
+- **History, Baseline comparison & trends.** Saves sessions of 30 seconds or longer, and shorter ones in which something stood out. Sessions in which something stood out are kept for 30 days and quiet ones for 2 (both can be changed); the ones you star or name are never deleted automatically. Comes with names, **Baseline** comparison against one or more runs, and trends for pinned and always focused apps, one line each: earlier runs on average → latest run.
 - **Quiet hover & inline controls.** Hovering over the panel icon shows nothing by default (configurable). Inline **Pin**, **Focus**, and **Ignore** buttons sit on every row. The pop-up remembers the view, sorting and spike list you used last. **Focus** and **Ignore** last for the current session; Ctrl+click keeps them for good. **Pin** always stays.
 
 ## What to expect & known limits
@@ -41,7 +41,7 @@
 - **GPU engine labels & integrated GPUs:** On AMD RX 7000 GPUs, hardware video decode is reported on the same engine counter as encode, so Culprit labels combined hardware video time as **video**. Integrated GPUs have no dedicated VRAM, so Culprit displays **Shared GPU mem** (GTT) instead.
 - **Wake-ups:** how often an app's threads are switched on or off a processor core each second (context switches). All threads are counted, every 10 seconds for apps without Focus. Sessions saved before this was so show none.
 - **The marks are estimates.** *1 core full*: a thread used at least 90% of a core for 10 seconds or more without a break. *Always active*: rests less than a tenth of the time, or 250 wake-ups a second or more. *Memory growing*: the lowest use of each 2 minutes has risen for at least 10 minutes, by 100 MB and a tenth or more. Memory counts as nearly full with under 8% available, graphics memory with under 5% (only AMD cards tell it).
-- **Short runs & reboots:** Runs shorter than **30 seconds** aren't saved unless you star or name them in History. Persistent runs survive Plasma restarts and sleep, but do not resume automatically across a full reboot.
+- **Short runs & reboots:** A run shorter than **30 seconds** is saved only if something stood out in it, or you star or name it in History. Persistent runs survive Plasma restarts and sleep, but do not resume automatically across a full reboot.
 - **English only.** This is a hobby project, not affiliated with KDE or OpenDeck.
 
 ## Requirements, install, and update
@@ -110,7 +110,7 @@ Culprit has no network access and sends nothing anywhere. Local state stays on y
 - `rules.json` — pinned, focused, and ignored app IDs and monitoring settings
 - `seen.json` — the ID, name, kind, and last-seen time of each app found during monitoring (removed after 30 days without the app, changeable)
 - `active.json` — current or most recent session summary
-- `sessions/*.json` — saved session summaries (auto-pruned after your chosen retention period unless starred with *Keep*)
+- `sessions/*.json` — saved session summaries (deleted after the times chosen in the settings, unless starred or named)
 - `trends.json` — compact per-session summary points for pinned and focused apps
 
 *Copy report* redacts your username, hostname, and home path from the text, but app names, OpenDeck plugin names, and session labels remain — review reports before sharing them publicly. See [SECURITY.md](SECURITY.md) for more details.

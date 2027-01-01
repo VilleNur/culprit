@@ -48,6 +48,8 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | The list of saved sessions depends on the running session's id only | The session changes every 2 s, and a new list rebuilds the rows and wipes a name being typed |
 | The timer's tooltip has the start time; the status line shows only a name, blocked sleep, an error, or that it's off or stopped | "Recording since 13:58" repeated the timer next to it |
 | Rows leave out processor use that rounds to 0.0% and wake-ups under 100/s | They said nothing and filled the list. The details still have both |
+| Sessions where something stood out are kept 30 days, quiet ones 2; starred or named ones always (`findings.rs`) | One time for all kept a pile of sessions with nothing in them. What counts is the same as in the answer sentence (`reasonsToSuspect` in logic.js has the same limits: change both), plus shortages of 30 s or more. Three spikes of one app count, one or two don't |
+| Old `rules.json` without `quiet_days`: 7 days (the old default) becomes 30 and 2, a chosen time stays, 0 keeps everything | Nobody who chose a time or "never" should lose sessions sooner than they asked for, except quiet ones |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
 | Report redaction of `$USER`, hostname, and `$HOME` | Strips obvious local identifiers from copied reports while clearly asking users to review app names and labels before sharing |
 

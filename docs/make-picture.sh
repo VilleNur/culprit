@@ -151,7 +151,7 @@ cat <<JSON
     "ignored": [],
     "seen_names": {},
     "normal_ms": 2000, "focus_ms": 500, "focus_only": false,
-    "persistent": true, "inhibit_sleep": false, "retention_days": 7,
+    "persistent": true, "inhibit_sleep": false, "retention_days": 30, "quiet_days": 2,
     "track_trends": true, "cpu_spike_pct": 30.0, "gpu_spike_pct": 40.0,
     "spike_min_secs": 2.0, "anomaly_cpu_pct": 4.5, "anomaly_gpu_pct": 12.0,
     "notify_spikes": false

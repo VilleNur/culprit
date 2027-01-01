@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::desktop::DesktopCatalog;
+use crate::findings::finding;
 use crate::model::{Segment, Session, SpikeEvent};
 use crate::opendeck::OpenDeckCatalog;
 use crate::sensors::{SensorReader, SysRoot};
@@ -343,13 +344,16 @@ pub fn run_collector(
 
     let _ = store.save_active(&engine.session);
     let _ = store.save_seen(&engine.seen_apps);
-    // Auto-save runs >= 30s (or any run explicitly starred with Keep).
-    if engine.session.active_secs() >= 30.0 || engine.session.keep {
+    // A shorter run is saved only if it was starred, named or showed something unusual.
+    if engine.session.active_secs() >= 30.0
+        || engine.session.is_kept()
+        || finding(&engine.session, &rules).is_some()
+    {
         let _ = store.save_history(&engine.session);
         let trends = build_trend_points(&engine.session, &rules);
         let _ = store.append_trends(&trends);
     }
-    let _ = store.prune_history(rules.retention_days, end_ts);
+    let _ = store.prune_history(&rules, end_ts);
     let _ = store.prune_seen(&rules, end_ts);
     store.clear_collector_pid(my_pid);
     Ok(())

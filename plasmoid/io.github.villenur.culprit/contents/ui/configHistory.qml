@@ -12,22 +12,41 @@ KCM.SimpleKCM {
 
     Kirigami.FormLayout {
         C.ComboBox {
-            Kirigami.FormData.label: "Remove old history after"
+            Kirigami.FormData.label: "Keep important sessions for"
             textRole: "text"
             valueRole: "days"
             model: [
-                { text: "3 days", days: 3 },
-                { text: "1 week (default)", days: 7 },
+                { text: "1 week", days: 7 },
                 { text: "2 weeks", days: 14 },
-                { text: "30 days", days: 30 },
-                { text: "Never", days: 0 }
+                { text: "30 days (default)", days: 30 },
+                { text: "90 days", days: 90 },
+                { text: "Always", days: 0 }
             ]
             currentIndex: {
                 const d = Backend.rules.retention_days
                 for (let i = 0; i < model.length; i++) if (model[i].days === d) return i
-                return 1
+                return 2
             }
             onActivated: Backend.setRuleOption("retention_days", currentValue)
+        }
+
+        C.ComboBox {
+            Kirigami.FormData.label: "Keep quiet sessions for"
+            textRole: "text"
+            valueRole: "days"
+            model: [
+                { text: "1 day", days: 1 },
+                { text: "2 days (default)", days: 2 },
+                { text: "1 week", days: 7 },
+                { text: "30 days", days: 30 },
+                { text: "Always", days: 0 }
+            ]
+            currentIndex: {
+                const d = Backend.rules.quiet_days
+                for (let i = 0; i < model.length; i++) if (model[i].days === d) return i
+                return 1
+            }
+            onActivated: Backend.setRuleOption("quiet_days", currentValue)
         }
 
         C.CheckBox {
@@ -47,7 +66,7 @@ KCM.SimpleKCM {
         }
 
         Hint {
-            text: "Sessions starred with Keep in History are never deleted automatically, so you can hold onto baseline runs when comparing older and newer versions of an app. Runs shorter than 30 seconds are skipped unless you star them. Settings here apply right away."
+            text: "A session is important if an app stood out in it, or if memory, graphics memory or the disk ran short. History shows why. Sessions you star or name are never deleted automatically. Settings here apply right away."
         }
     }
 }

@@ -37,11 +37,19 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: Logic.fmtDuration(root.meta.active_secs)
                     + " · " + root.meta.segment_count + (root.meta.segment_count === 1 ? " part" : " parts")
-                    + (root.meta.spike_count === undefined ? ""
-                        : (" · " + root.meta.spike_count + (root.meta.spike_count === 1 ? " spike" : " spikes")))
+                    + (root.meta.finding === null ? " · Nothing unusual" : "")
                     + (root.meta.avg_watts != null ? (" · " + root.meta.avg_watts + " W") : "")
                 font: K.Theme.smallFont
                 opacity: 0.75
+            }
+            C.Label {
+                visible: !!root.meta.finding
+                Layout.fillWidth: true
+                text: root.meta.finding || ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                font: K.Theme.smallFont
+                color: K.Theme.neutralTextColor
             }
         }
 
@@ -59,7 +67,7 @@ ColumnLayout {
             icon.name: root.meta.keep ? "rating" : "rating-unrated"
             down: pressed || !!root.meta.keep
             onClicked: Backend.keepSession(root.meta.id, !root.meta.keep)
-            QQC2.ToolTip.text: root.meta.keep ? "Kept: never deleted automatically" : "Keep this session: never delete it automatically"
+            QQC2.ToolTip.text: root.meta.keep ? "Kept: never deleted automatically" : (root.meta.label ? "Named sessions are never deleted automatically either" : "Keep this session: never delete it automatically")
             QQC2.ToolTip.visible: hovered
         }
 

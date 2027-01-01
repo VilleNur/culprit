@@ -244,8 +244,8 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         font: K.Theme.smallFont
         opacity: 0.72
-        text: (root.savedSessions.length === 0 ? "No saved sessions yet. " : "")
-            + "Runs under 30 s are saved only if you star or name them."
+        visible: root.savedSessions.length === 0
+        text: "No saved sessions yet."
     }
 
     Repeater {

@@ -1085,6 +1085,11 @@ impl Session {
         }
     }
 
+    /// Starred or named: never deleted automatically.
+    pub fn is_kept(&self) -> bool {
+        self.keep || !self.label.is_empty()
+    }
+
     pub fn active_secs(&self) -> f64 {
         self.segments.iter().map(|s| s.active_secs).sum()
     }
@@ -1374,7 +1379,9 @@ pub struct Rules {
     /// Strictly sleep-safe by default; only blocks sleep if explicitly enabled.
     pub inhibit_sleep: bool,
     /// Auto-prune unkept history sessions older than N days (0 = never prune).
+    /// Days to keep sessions with something unusual, and the quiet ones. 0 = always.
     pub retention_days: u64,
+    pub quiet_days: u64,
     /// Auto-remove unseen apps without Pin/Focus/Ignore rules after N days (0 = never).
     pub forget_inactive_days: u64,
     /// Record compact trend points for pinned/focused apps when sessions end.
@@ -1403,7 +1410,8 @@ impl Default for Rules {
             focus_only: false,
             persistent: true,
             inhibit_sleep: false,
-            retention_days: 7,
+            retention_days: 30,
+            quiet_days: 2,
             forget_inactive_days: 30,
             track_trends: true,
             cpu_spike_pct: 30.0,
@@ -1498,6 +1506,7 @@ impl Rules {
             ("persistent", Value::Bool(self.persistent)),
             ("inhibit_sleep", Value::Bool(self.inhibit_sleep)),
             ("retention_days", Value::Num(self.retention_days as f64)),
+            ("quiet_days", Value::Num(self.quiet_days as f64)),
             (
                 "forget_inactive_days",
                 Value::Num(self.forget_inactive_days as f64),
@@ -1562,6 +1571,12 @@ impl Rules {
         }
         if let Some(x) = v.get("retention_days").and_then(Value::as_u64) {
             r.retention_days = x.min(3650);
+            match v.get("quiet_days").and_then(Value::as_u64) {
+                Some(q) => r.quiet_days = q.min(3650),
+                // From before quiet sessions had their own time: 7 was the default for all.
+                None if x == 7 => r.retention_days = 30,
+                None => r.quiet_days = x.min(r.quiet_days),
+            }
         }
         if let Some(x) = v.get("forget_inactive_days").and_then(Value::as_u64) {
             r.forget_inactive_days = x.min(3650);

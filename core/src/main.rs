@@ -2,6 +2,7 @@
 
 mod collector;
 mod desktop;
+mod findings;
 mod json;
 #[cfg(test)]
 mod measure_tests;
@@ -692,6 +693,9 @@ fn apply_rule_setting(rules: &mut Rules, key: &str, val: &str) -> Result<(), Str
         "focus_only" => rules.focus_only = parse_bool(val)?,
         "persistent" => rules.persistent = parse_bool(val)?,
         "inhibit_sleep" => rules.inhibit_sleep = parse_bool(val)?,
+        "quiet_days" => {
+            rules.quiet_days = val.parse::<u64>().map_err(|_| "bad quiet_days")?.min(3650)
+        }
         "retention_days" => {
             rules.retention_days = val
                 .parse::<u64>()
@@ -752,6 +756,7 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             let list = store.list_history();
+            let rules = store.load_rules();
             if want_json {
                 let items: Vec<Value> = list
                     .iter()
@@ -767,6 +772,10 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
                             ("segment_count", Value::Num(s.segments.len() as f64)),
                             ("app_count", Value::Num(s.merged_apps().len() as f64)),
                             ("spike_count", Value::Num(s.all_spikes().len() as f64)),
+                            (
+                                "finding",
+                                findings::finding(s, &rules).map_or(Value::Null, Value::Str),
+                            ),
                             (
                                 "avg_watts",
                                 bat.avg_watts()
@@ -792,12 +801,13 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
                         &format!(" — {}", s.label)
                     };
                     println!(
-                        "{}{keep}{lbl} · {} ({} part{}, {} spikes)",
+                        "{}{keep}{lbl} · {} ({} part{}, {} spikes) · {}",
                         s.id,
                         fmt_duration(s.active_secs()),
                         s.segments.len(),
                         if s.segments.len() == 1 { "" } else { "s" },
-                        s.all_spikes().len()
+                        s.all_spikes().len(),
+                        findings::finding(&s, &rules).unwrap_or("Nothing unusual".into())
                     );
                 }
             }
@@ -854,7 +864,7 @@ fn cmd_history(store: &Store, args: &[String]) -> Result<(), String> {
         }
         "prune" => {
             let rules = store.load_rules();
-            let n = store.prune_history(rules.retention_days, now_unix());
+            let n = store.prune_history(&rules, now_unix());
             if want_json {
                 println!(
                     "{}",

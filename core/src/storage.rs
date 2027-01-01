@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::findings::finding;
 use crate::json::{self, Value, obj};
 use crate::model::{Rules, SeenApp, Session, TrendPoint};
 
@@ -344,19 +345,22 @@ impl Store {
         Ok(())
     }
 
-    /// Remove unkept history sessions older than `retention_days` (0 = never prune).
-    pub fn prune_history(&self, retention_days: u64, now_ts: u64) -> usize {
-        if retention_days == 0 {
-            return 0;
-        }
-        let cutoff = now_ts.saturating_sub(retention_days * 86_400);
+    /// Remove old sessions that aren't starred or named: quiet ones after `quiet_days`, the ones
+    /// with something unusual after `retention_days` (0 = never).
+    pub fn prune_history(&self, rules: &Rules, now_ts: u64) -> usize {
+        let older_than =
+            |s: &Session, days: u64| days > 0 && s.end_ts < now_ts.saturating_sub(days * 86_400);
         let mut removed = 0;
         for sess in self.list_history() {
-            if !sess.keep
-                && sess.end_ts > 0
-                && sess.end_ts < cutoff
-                && self.delete_history(&sess.id).is_ok()
-            {
+            if sess.is_kept() || sess.end_ts == 0 {
+                continue;
+            }
+            let days = if finding(&sess, rules).is_some() {
+                rules.retention_days
+            } else {
+                rules.quiet_days
+            };
+            if older_than(&sess, days) && self.delete_history(&sess.id).is_ok() {
                 removed += 1;
             }
         }
@@ -593,8 +597,32 @@ mod tests {
             .save_history(&make("recent", now - 86_400, false))
             .unwrap();
 
-        let removed = store.prune_history(7, now);
-        assert_eq!(removed, 1);
+        let mut named = make("old_named", old_ts, false);
+        named.label = "Before the update".into();
+        store.save_history(&named).unwrap();
+        let mut unusual = make("old_unusual", old_ts, false);
+        unusual.segments[0].active_secs = 600.0;
+        let mut app = crate::model::AppMetrics::new(
+            "app:game".into(),
+            "Game".into(),
+            String::new(),
+            crate::model::AppKind::App,
+        );
+        app.spike_count = 5;
+        unusual.segments[0].apps.insert("app:game".into(), app);
+        store.save_history(&unusual).unwrap();
+
+        let mut rules = Rules::default();
+        assert_eq!((rules.quiet_days, rules.retention_days), (2, 30));
+        assert_eq!(store.prune_history(&rules, now), 1);
+        for id in ["old_named", "old_unusual"] {
+            assert!(store.load_session(id).is_some(), "{id} must stay");
+        }
+        rules.retention_days = 7;
+        assert_eq!(store.prune_history(&rules, now), 1);
+        assert!(store.load_session("old_unusual").is_none());
+        rules.quiet_days = 0;
+        assert_eq!(store.prune_history(&rules, now + 900 * 86_400), 0);
         let remaining: Vec<String> = store.list_history().into_iter().map(|s| s.id).collect();
         assert!(remaining.contains(&"old_keep".to_string()));
         assert!(remaining.contains(&"recent".to_string()));
@@ -670,7 +698,7 @@ mod tests {
         assert!(store.load_rules().pinned.contains("app:alpha"));
 
         // Fast history file count without parsing (bug #19)
-        assert_eq!(store.count_history(), 2);
+        assert_eq!(store.count_history(), 3);
 
         let _ = fs::remove_dir_all(&tmp);
     }
