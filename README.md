@@ -107,6 +107,7 @@ culprit rules get | pin ID | unpin ID | focus ID | unfocus ID | ignore ID | unig
 culprit rules session-focus ID | session-unfocus ID | session-ignore ID | session-unignore ID [--session ID]
 culprit rules set KEY VALUE
 culprit history list | show ID | keep ID | unkeep ID | label ID TEXT | delete ID | prune [--json]
+culprit history export ID FILE | import FILE
 culprit compare BASE_ID ID1 [ID2 ...] [--json]
 culprit trends [--app ID] [--json]
 culprit report [--session ID] [--segment PARTS]
