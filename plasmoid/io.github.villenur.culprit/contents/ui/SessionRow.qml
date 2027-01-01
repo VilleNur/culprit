@@ -12,8 +12,7 @@ ColumnLayout {
     required property var view // the HistoryView, which holds what is being edited or compared
     property bool current: false // not a finished, saved session: only Keep and Name make sense
 
-    readonly property bool isBaseline: root.view.baselineId === root.meta.id
-    readonly property bool isTarget: root.view.compareTargetIds.indexOf(root.meta.id) >= 0
+    readonly property bool compared: root.view.compareIds.indexOf(root.meta.id) >= 0
     Layout.fillWidth: true
     spacing: 2
 
@@ -30,7 +29,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: (root.meta.label ? root.meta.label + " · " : "") + Logic.fmtDateShort(root.meta.start_ts)
                 textFormat: Text.PlainText
-                font.weight: root.meta.keep || root.isBaseline ? Font.DemiBold : Font.Normal
+                font.weight: root.meta.keep || root.compared ? Font.DemiBold : Font.Normal
                 elide: Text.ElideRight
             }
             C.Label {
@@ -39,6 +38,7 @@ ColumnLayout {
                     + " · " + root.meta.segment_count + (root.meta.segment_count === 1 ? " part" : " parts")
                     + (root.meta.finding === null ? " · Nothing unusual" : "")
                     + (root.meta.avg_watts != null ? (" · " + root.meta.avg_watts + " W") : "")
+                wrapMode: Text.WordWrap
                 font: K.Theme.smallFont
                 opacity: 0.75
             }
@@ -86,26 +86,14 @@ ColumnLayout {
             QQC2.ToolTip.visible: hovered
         }
 
-        // Baseline / Multi-session Compare toggle
         C.Button {
             visible: !root.current
-            text: !root.view.baselineId
-                ? "Baseline"
-                : (root.isBaseline ? "Baseline" : (root.isTarget ? "Comparing" : "+ Compare"))
-            down: pressed || root.isBaseline || root.isTarget
-            onClicked: {
-                if (!root.view.baselineId) {
-                    root.view.baselineId = root.meta.id
-                    root.view.compareTargetIds = []
-                } else if (root.isBaseline) {
-                    root.view.clearComparison()
-                } else {
-                    root.view.toggleCompareTarget(root.meta.id)
-                }
-            }
-            QQC2.ToolTip.text: !root.view.baselineId
-                ? "Compare other sessions with this one"
-                : (root.isBaseline ? "The others are compared with this one. Click to stop." : (root.isTarget ? "Remove from comparison" : "Compare this session with the baseline"))
+            text: "Compare"
+            down: pressed || root.compared
+            onClicked: root.view.toggleCompare(root.meta.id)
+            QQC2.ToolTip.text: root.compared
+                ? "Leave out of the comparison"
+                : (root.view.compareIds.length > 0 ? "Add to the comparison" : "Compare this session with others")
             QQC2.ToolTip.visible: hovered
         }
 
@@ -132,8 +120,7 @@ ColumnLayout {
             text: "Delete"
             onClicked: {
                 root.view.confirmDeleteId = ""
-                if (root.isBaseline) root.view.clearComparison()
-                else if (root.isTarget) root.view.toggleCompareTarget(root.meta.id)
+                if (root.compared) root.view.toggleCompare(root.meta.id)
                 Backend.deleteSession(root.meta.id)
             }
         }

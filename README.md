@@ -42,7 +42,7 @@
 **History**
 
 - **Sessions of 30 seconds or longer are saved,** and shorter ones if something stood out. Those where something stood out are kept for 30 days and quiet ones for 2. Both times can be changed. The ones you star or name are never deleted automatically.
-- **Compare** sessions with a baseline, for example before and after an update.
+- **Compare** two or more sessions, for example before and after an update. The oldest comes first.
 - **Trends:** one line for each pinned or always focused app, earlier sessions on average → the latest.
 
 ## Limits
@@ -115,7 +115,7 @@ culprit plugins [--json]
 - `PARTS` are the parts of a session, **counted from 0**: one (`2`), several (`0,2`) or a range (`0-3`).
 - The `session-` rules last for the current session, or change a saved one with `--session`.
 - `restore-spikes` undoes the latest `clear-spikes` of the running session.
-- `rules set` changes a setting. Keys and defaults: `sensitivity normal` (`low`, `normal` or `high`; sets the five limits `cpu_spike_pct 30`, `gpu_spike_pct 40`, `anomaly_cpu_pct 4.5`, `anomaly_gpu_pct 12` and `spike_min_secs 2`), `normal_ms 2000`, `focus_ms 500`, `focus_only false`, `persistent true`, `inhibit_sleep false`, `notify_spikes false`, `retention_days 30`, `quiet_days 2`, `track_trends true`, `forget_inactive_days 30`. Days: `0` = always.
+- `rules set` changes a setting. Keys and defaults: `sensitivity normal` (`low`, `normal` or `high`; sets the five limits `cpu_spike_pct 30`, `gpu_spike_pct 40`, `anomaly_cpu_pct 4.5`, `anomaly_gpu_pct 12` and `spike_min_secs 2`), `normal_ms 2000`, `focus_ms 500`, `persistent true`, `inhibit_sleep false`, `notify_spikes false`, `retention_days 30`, `quiet_days 2`, `track_trends true`, `forget_inactive_days 30`. Days: `0` = always.
 - `rules prune` removes apps not seen for `forget_inactive_days` from the list of known apps, and `history prune` removes old sessions. Both also happen by themselves when a recording ends.
 
 ## Privacy

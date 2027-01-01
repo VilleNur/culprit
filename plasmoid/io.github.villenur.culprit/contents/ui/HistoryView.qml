@@ -5,11 +5,11 @@ import org.kde.kirigami as K
 import org.kde.plasma.components as C
 import "logic.js" as Logic
 
-// History, Keep/Label, Baseline & multi-session comparison, and Pinned-App Trends view.
+// Saved sessions, comparing them, and the trends of pinned apps.
 ColumnLayout {
     id: root
-    property string baselineId: ""
-    property var compareTargetIds: []
+    property var compareIds: [] // in the order they were clicked
+    readonly property bool comparing: compareIds.length > 1 && !!Backend.comparison
     property bool compareIncludeSystem: false
     property string editingLabelId: ""
     property string confirmDeleteId: ""
@@ -32,31 +32,26 @@ ColumnLayout {
 
     function fmtPctDelta(ch) {
         if (ch === null || ch === undefined) return ""
-        if (Math.abs(ch) > 500) return "" // huge ratio from tiny baseline — actual before→after numbers tell the story
+        if (Math.abs(ch) > 500) return "" // huge ratio from a tiny start — actual before→after numbers tell the story
         return " (" + (ch > 0 ? "+" : "") + Math.round(ch) + "%)"
     }
 
-    function toggleCompareTarget(id) {
-        const cur = compareTargetIds.slice()
+    function toggleCompare(id) {
+        const cur = compareIds.slice()
         const idx = cur.indexOf(id)
         if (idx >= 0) cur.splice(idx, 1)
         else cur.push(id)
-        compareTargetIds = cur
-        if (cur.length === 0) Backend.comparison = null
-        else Backend.compareSessions(baselineId, cur)
+        compareIds = cur
+        const order = Logic.compareOrder(cur, Backend.history)
+        Backend.compareSessions(order[0], order.slice(1)) // with less than two, it clears
     }
 
     function clearComparison() {
-        baselineId = ""
-        compareTargetIds = []
+        compareIds = []
         Backend.comparison = null
     }
 
-    readonly property var comparedApps: {
-        const all = Backend.comparison?.apps || []
-        const filtered = compareIncludeSystem ? all : all.filter(a => a.kind !== "system")
-        return filtered.slice(0, 10)
-    }
+    readonly property var comparedApps: Logic.comparedRows(Backend.comparison?.apps, compareIncludeSystem, 10)
 
     spacing: K.Units.largeSpacing
 
@@ -84,22 +79,21 @@ ColumnLayout {
         }
     }
 
-    // Hint bar while a baseline is selected before picking targets
     K.InlineMessage {
         Layout.fillWidth: true
-        visible: root.baselineId.length > 0 && !Backend.comparison
-        text: "Baseline chosen. Click + Compare on the sessions to compare with it."
+        visible: root.compareIds.length === 1
+        text: "Now click Compare on another session, or on several."
         actions: [
             K.Action {
-                text: "Clear"
+                text: "Cancel"
                 onTriggered: root.clearComparison()
             }
         ]
     }
 
-    // Rich comparison card (supports Baseline vs 1, 2, 3+ sessions!)
+    // The comparison: the oldest session → the newer ones
     Rectangle {
-        visible: !!Backend.comparison
+        visible: root.comparing
         Layout.fillWidth: true
         radius: 6
         color: Qt.alpha(K.Theme.highlightColor, 0.1)
@@ -124,7 +118,7 @@ ColumnLayout {
                             const b = Backend.comparison?.baseline
                             const ts = Backend.comparison?.targets || []
                             const tNames = ts.map(t => root.sessionTitle(t)).join(", ")
-                            return "Baseline: " + root.sessionTitle(b) + " → " + tNames
+                            return root.sessionTitle(b) + " → " + tNames
                         }
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
@@ -148,10 +142,11 @@ ColumnLayout {
                     }
                 }
                 C.ToolButton {
-                    text: root.compareIncludeSystem ? "Hide system" : "Show system"
-                    onClicked: root.compareIncludeSystem = !root.compareIncludeSystem
-                    QQC2.ToolTip.text: "System services in the comparison"
+                    text: "System"
+                    down: pressed || root.compareIncludeSystem
+                    QQC2.ToolTip.text: root.compareIncludeSystem ? "Hide system services" : "Show system services too"
                     QQC2.ToolTip.visible: hovered
+                    onClicked: root.compareIncludeSystem = !root.compareIncludeSystem
                 }
                 C.ToolButton {
                     icon.name: "dialog-close"
@@ -159,6 +154,15 @@ ColumnLayout {
                     QQC2.ToolTip.text: "Close comparison"
                     QQC2.ToolTip.visible: hovered
                 }
+            }
+
+            C.Label {
+                visible: root.comparedApps.some(a => !Logic.ranInAll(a))
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                font: K.Theme.smallFont
+                opacity: 0.72
+                text: "–: not running in that session"
             }
 
             K.Separator { Layout.fillWidth: true; opacity: 0.45 }
@@ -187,11 +191,12 @@ ColumnLayout {
                         // Headline CPU summary (2 sessions: before → after; 3+ sessions: series)
                         C.Label {
                             readonly property var ch: crow.modelData.cpu_change_pct
-                            text: crow.multi
-                                ? ("CPU " + crow.modelData.base_cpu_avg_pct.toFixed(1) + "% → " + crow.targets.map(t => t.cpu_avg_pct.toFixed(1) + "%").join(" → "))
-                                : ("CPU " + crow.modelData.base_cpu_avg_pct.toFixed(1) + "% → " + crow.modelData.new_cpu_avg_pct.toFixed(1) + "%" + root.fmtPctDelta(ch))
+                            readonly property bool comparable: Logic.ranInAll(crow.modelData)
+                            text: "CPU " + Logic.series(crow.modelData,
+                                    [crow.modelData.base_cpu_avg_pct].concat(crow.targets.map(t => t.cpu_avg_pct)), v => v.toFixed(1) + "%")
+                                + (crow.multi || !comparable ? "" : root.fmtPctDelta(ch))
                             color: {
-                                if (crow.multi) return K.Theme.textColor
+                                if (crow.multi || !comparable) return K.Theme.textColor
                                 const d = crow.modelData.new_cpu_avg_pct - crow.modelData.base_cpu_avg_pct
                                 if ((ch !== null && ch <= -10) || d <= -0.5) return K.Theme.positiveTextColor
                                 if ((ch !== null && ch >= 15) || d >= 0.8) return K.Theme.negativeTextColor
@@ -211,13 +216,12 @@ ColumnLayout {
                             const m = crow.modelData
                             const ts = crow.targets
                             let parts = []
-                            const ramTrail = ts.map(t => Logic.fmtBytes(t.ram_peak_bytes)).join(" → ")
-                            const ramDelta = !crow.multi ? Logic.fmtDeltaBytes(m.ram_delta_bytes) : ""
-                            parts.push("RAM " + Logic.fmtBytes(m.base_ram_peak_bytes) + " → " + ramTrail + (ramDelta ? (" (" + ramDelta + ")") : ""))
+                            const ramDelta = !crow.multi && Logic.ranInAll(m) ? Logic.fmtDeltaBytes(m.ram_delta_bytes) : ""
+                            parts.push("RAM " + Logic.series(m, [m.base_ram_peak_bytes].concat(ts.map(t => t.ram_peak_bytes)), Logic.fmtBytes) + (ramDelta ? (" (" + ramDelta + ")") : ""))
 
                             const anyGpu = (m.base_gpu_avg_pct || 0) >= 0.2 || ts.some(t => (t.gpu_avg_pct || 0) >= 0.2)
                             if (anyGpu) {
-                                parts.push("GPU " + m.base_gpu_avg_pct.toFixed(1) + "% → " + ts.map(t => t.gpu_avg_pct.toFixed(1) + "%").join(" → "))
+                                parts.push("GPU " + Logic.series(m, [m.base_gpu_avg_pct].concat(ts.map(t => t.gpu_avg_pct)), v => v.toFixed(1) + "%"))
                             }
 
                             // 0 also means unknown: the first versions didn't count all threads.
@@ -229,7 +233,7 @@ ColumnLayout {
 
                             const anySpikes = (m.base_spikes || 0) > 0 || ts.some(t => (t.spikes || 0) > 0)
                             if (anySpikes) {
-                                parts.push("Spikes " + m.base_spikes + " → " + ts.map(t => t.spikes).join(" → "))
+                                parts.push("Spikes " + Logic.series(m, [m.base_spikes].concat(ts.map(t => t.spikes)), v => String(v)))
                             }
                             return parts.join(" · ")
                         }

@@ -50,11 +50,6 @@ KCM.SimpleKCM {
                 { text: "1 second", ms: 1000 }
             ]
         }
-        C.CheckBox {
-            text: "While an app is focused, watch only focused apps"
-            checked: Backend.rules.focus_only
-            onToggled: Backend.setRuleOption("focus_only", checked)
-        }
 
         Item { Kirigami.FormData.isSection: true }
         C.ComboBox {

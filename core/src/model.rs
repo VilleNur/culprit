@@ -1373,7 +1373,6 @@ pub struct Rules {
     pub seen_apps: BTreeMap<String, SeenApp>,
     pub normal_ms: u64,
     pub focus_ms: u64,
-    pub focus_only: bool,
     /// Persistent by default (cleanly cuts segments on sleep or Plasma exit).
     pub persistent: bool,
     /// Strictly sleep-safe by default; only blocks sleep if explicitly enabled.
@@ -1407,7 +1406,6 @@ impl Default for Rules {
             seen_apps: BTreeMap::new(),
             normal_ms: 2000,
             focus_ms: 500,
-            focus_only: false,
             persistent: true,
             inhibit_sleep: false,
             retention_days: 30,
@@ -1502,7 +1500,6 @@ impl Rules {
             ("seen_apps", Value::Obj(seen_apps)),
             ("normal_ms", Value::Num(self.normal_ms as f64)),
             ("focus_ms", Value::Num(self.focus_ms as f64)),
-            ("focus_only", Value::Bool(self.focus_only)),
             ("persistent", Value::Bool(self.persistent)),
             ("inhibit_sleep", Value::Bool(self.inhibit_sleep)),
             ("retention_days", Value::Num(self.retention_days as f64)),
@@ -1559,9 +1556,6 @@ impl Rules {
         }
         if let Some(x) = v.get("focus_ms").and_then(Value::as_u64) {
             r.focus_ms = x.clamp(200, 5_000);
-        }
-        if let Some(x) = v.get("focus_only").and_then(Value::as_bool) {
-            r.focus_only = x;
         }
         if let Some(x) = v.get("persistent").and_then(Value::as_bool) {
             r.persistent = x;

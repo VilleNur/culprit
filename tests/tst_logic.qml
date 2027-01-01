@@ -364,4 +364,31 @@ TestCase {
         compare(Logic.withCurrent([{ text: "1 second", ms: 1000 }], "ms", 2500, "seconds")[1].text, "2.5 seconds")
         compare(Logic.indexOfValue(days, "days", 0), 1)
     }
+
+    function test_sorting_menu() {
+        const names = has => Logic.sortChoices(has).map(c => c.text).join()
+        compare(names(false), "Smart,CPU,GPU,RAM,Wake-ups,Spikes")
+        compare(names(true), "Smart,CPU,GPU,RAM,Wake-ups,Spikes,Battery")
+        compare([0, 1, 2, 6, 7, 99].map(n => Logic.sortInUse(n, false)).join(), "0,2,2,6,0,0", "1 was CPU time")
+        compare(Logic.sortInUse(Logic.SORT_BATTERY, true), Logic.SORT_BATTERY)
+    }
+
+    function test_compared_sessions_go_from_old_to_new() {
+        const history = [{ id: "new", start_ts: 30 }, { id: "mid", start_ts: 20 }, { id: "old", start_ts: 10 }]
+        compare(Logic.compareOrder(["new", "old", "mid"], history).join(), "old,mid,new")
+        compare(Logic.compareOrder(["new", "deleted"], history).join(), "new")
+        compare(Logic.compareOrder([], history).length, 0)
+    }
+
+    function test_comparing_apps_that_did_not_run() {
+        const both = { kind: "app", name: "Both", base_ram_peak_bytes: 9, targets: [{ ram_peak_bytes: 9 }] }
+        const gone = { kind: "app", name: "Gone", base_ram_peak_bytes: 9, targets: [{ ram_peak_bytes: 0 }] }
+        const sys = { kind: "system", name: "Sys", base_ram_peak_bytes: 9, targets: [{ ram_peak_bytes: 9 }] }
+        const pct = v => v.toFixed(1) + "%"
+        compare(Logic.series(both, [2.3, 0], pct), "2.3% → 0.0%")
+        compare(Logic.series(gone, [2.3, 0], pct), "2.3% → –")
+        compare(Logic.comparedRows([gone, sys, both], false, 10).map(a => a.name).join(), "Both,Gone")
+        compare(Logic.comparedRows([gone, sys, both], true, 2).map(a => a.name).join(), "Sys,Both")
+        compare(Logic.comparedRows(undefined, true, 2).length, 0)
+    }
 }

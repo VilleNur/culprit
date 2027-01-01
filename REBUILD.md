@@ -26,7 +26,7 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | 3-layer grouping: OpenDeck `.sdPlugin` (exe or OpenDeck descent only) → systemd cgroup (Proton `.exe` preference, no interpreter `.desktop` indexing) → desktop/exe | Prevents unrelated editors with `.sdPlugin` in cwd/args from matching a plugin, names Proton games by their real `.exe` rather than `python3`, never derives app names from inline code, also in joined options such as `perl -ne`, and rolls OS plumbing into one alert-highlighting `System` row |
 | Per-part active battery drain + on-battery-only energy share | Counts drops only while discharging, so charging in between hides nothing. Sleep drain is shown separately and counted only between two adjacent parts with a sleep between them. Bases app battery share strictly on work done while discharging |
 | Focus and Ignore for one session (click) or for good (Ctrl+click); Pin always for good | Focus is for looking into one run, and an accidental Ignore shouldn't hide an app forever. A pin is what makes trends work, so it stays. The session's own rules are saved in the session (`session_focused`, `session_ignored`); a message with *Always* and *Undo* tells about it at the first click. Trends follow only the permanent rules |
-| One Monitor row: *Off*, *On*, *Set time* | *Set time* takes `15:30` or `30m`/`2h`, which made the two `+15 min`/`+1 h` buttons and their two settings unnecessary |
+| One Record row: *Off*, *On*, *Set time* | *Set time* takes `15:30` or `30m`/`2h`, which made the two `+15 min`/`+1 h` buttons and their two settings unnecessary |
 | Views *Grouped* and *Individual* | They were *Apps* and *All*, but the first one shows plugins and System too |
 | Seen apps are forgotten after `forget_inactive_days` (30), with a control command for a running collector | The collector has its own list and would write removed apps back. Names kept in `rules.json` by early versions are moved to `seen.json` and dated once |
 | The pop-up remembers the last view, sorting and spike list (`lastView`, `lastSort`, `lastSpikeView`, not in the settings) | Three "default" settings said the same with more work. The *Actions menu* row style went too: the icons do the same with fewer clicks |
@@ -56,6 +56,10 @@ A quiet, on-demand KDE Plasma 6 resource & spike monitor for both a desktop PC (
 | Number lists in the settings are `ChoiceBox`, which adds the value in use if it isn't a choice | With `retention_days 3` the list showed "30 days (default)" as chosen |
 | The arrow in a saved session goes back to History, *Close* to the current view | Both did the same |
 | Words: *recording* is the act, *session* what it makes, *part* a piece of it | The texts mixed run, session and monitoring |
+| *Compare* on each session, always oldest → newer | *Baseline* and *+ Compare* needed a tooltip to understand. The order of clicks doesn't matter. The `compare` command still takes the first one as the base |
+| In a comparison, an app that wasn't running shows "–" and comes after the others | It showed a green "-100%", as if it had got better |
+| No sorting by CPU time | It gave the same order as CPU %: both are divided by the same session time. The number 1 in saved settings now means CPU |
+| No setting for checking only focused apps (`focus_only`) | It saved little and hid the real culprit. Between the full scans only focused apps are checked anyway |
 | Brief 6-second `NeedsAttentionStatus` pulse + keyed in-place `ListModel`s | Prevents auto-hide panels from sticking open after a spike, while in-place `ListModel` updates keep expanded cards and tooltips rock-solid across refreshes |
 | Report redaction of `$USER`, hostname, and `$HOME` | Strips obvious local identifiers from copied reports while clearly asking users to review app names and labels before sharing |
 

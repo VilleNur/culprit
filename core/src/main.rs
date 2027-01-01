@@ -682,7 +682,6 @@ fn apply_rule_setting(rules: &mut Rules, key: &str, val: &str) -> Result<(), Str
                 .map_err(|_| "bad focus_ms")?
                 .clamp(200, 5_000)
         }
-        "focus_only" => rules.focus_only = parse_bool(val)?,
         "persistent" => rules.persistent = parse_bool(val)?,
         "inhibit_sleep" => rules.inhibit_sleep = parse_bool(val)?,
         "quiet_days" => {

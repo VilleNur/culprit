@@ -335,6 +335,19 @@ function filterAndSortApps(apps, rules, filterIdx, sortIdx, showIgnored, session
     return out;
 }
 
+// The choices of the sorting menu. Their numbers are saved, so they never change. 1 was "CPU time",
+// which gave the same order as CPU.
+function sortChoices(hasBattery) {
+    var out = [{ text: "Smart", sort: 0 }, { text: "CPU", sort: 2 }, { text: "GPU", sort: 3 }, { text: "RAM", sort: 4 },
+        { text: "Wake-ups", sort: 5 }, { text: "Spikes", sort: 6 }];
+    return hasBattery ? out.concat([{ text: "Battery", sort: SORT_BATTERY }]) : out;
+}
+
+function sortInUse(saved, hasBattery) {
+    if (saved === 1) return 2;
+    return indexOfValue(sortChoices(hasBattery), "sort", saved) < 0 ? 0 : saved;
+}
+
 var SORT_BATTERY = 7;
 var SORT_ENERGY = 8; // not in the menu
 
@@ -353,7 +366,6 @@ function smartScore(a) {
 function metricOf(a, sortIdx) {
     switch (sortIdx) {
         case 0: return smartScore(a);
-        case 1: return a.cpu_secs || 0;
         case 2: return a.cpu_avg_pct || 0;
         case 3: return a.gpu_avg_pct || 0;
         case 4: return a.ram_peak_bytes || 0;
@@ -466,6 +478,35 @@ function currentSession(session, history, recording) {
     if (recording) return session;
     var saved = (history || []).some(function(h) { return h.id === session.id; });
     return !saved && (session.active_secs || 0) < 30 ? session : null;
+}
+
+// The sessions to compare, oldest first, whatever the order they were clicked in.
+function compareOrder(ids, history) {
+    var at = {};
+    (history || []).forEach(function(h) { at[h.id] = h.start_ts || 0; });
+    return (ids || []).filter(function(id) { return at[id] !== undefined; })
+        .sort(function(a, b) { return at[a] - at[b]; });
+}
+
+// Was the app running in each compared session? An app always has some memory.
+function ranIn(row) {
+    return [(row.base_ram_peak_bytes || 0) > 0].concat((row.targets || []).map(function(t) { return (t.ram_peak_bytes || 0) > 0; }));
+}
+
+function ranInAll(row) {
+    return ranIn(row).every(function(r) { return r; });
+}
+
+// "2.3% → 1.1%", with "–" for a session in which the app wasn't running.
+function series(row, values, format) {
+    var ran = ranIn(row);
+    return values.map(function(v, i) { return ran[i] ? format(v || 0) : "–"; }).join(" → ");
+}
+
+// Apps that ran in every session first: only they can be compared.
+function comparedRows(rows, withSystem, max) {
+    var shown = (rows || []).filter(function(a) { return withSystem || a.kind !== "system"; });
+    return shown.filter(ranInAll).concat(shown.filter(function(a) { return !ranInAll(a); })).slice(0, max);
 }
 
 function statusLine(session, recording) {

@@ -24,7 +24,7 @@ QtObject {
     property var shortages: []
     property var rules: ({
         pinned: [], focused: [], ignored: [], seen_names: {}, seen_apps: {},
-        normal_ms: 2000, focus_ms: 500, focus_only: false,
+        normal_ms: 2000, focus_ms: 500,
         persistent: true, inhibit_sleep: false, retention_days: 30, quiet_days: 2,
         forget_inactive_days: 30,
         track_trends: true, cpu_spike_pct: 30, gpu_spike_pct: 40,

@@ -322,10 +322,9 @@ pub fn run_collector(
         let dt = elapsed.as_secs_f64();
         last_tick = Instant::now();
 
-        // "Only watch focused apps" needs a focused app. Without one everything is watched.
-        let do_full = !has_focus
-            || (!eff_rules.focus_only
-                && last_full_scan.elapsed() >= Duration::from_millis(eff_rules.normal_ms));
+        // Between the full scans, only the focused apps are checked.
+        let do_full =
+            !has_focus || last_full_scan.elapsed() >= Duration::from_millis(eff_rules.normal_ms);
         if do_full {
             last_full_scan = Instant::now();
         }

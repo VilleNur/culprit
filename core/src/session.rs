@@ -582,7 +582,7 @@ impl SessionEngine {
             entry.full_threads += full_threads;
         }
 
-        // Prune exited processes using live_keys even during focus_only ticks!
+        // Prune exited processes using live_keys also on ticks that check only focused apps.
         if !snap.live_keys.is_empty() {
             self.prev_procs.retain(|k, _| snap.live_keys.contains(k));
         } else if is_full_scan {
@@ -2024,9 +2024,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_drm_does_not_reset_counters_and_live_keys_prunes_in_focus_only() {
+    fn unknown_drm_does_not_reset_counters_and_live_keys_prunes_between_full_scans() {
         let rules = Rules {
-            focus_only: true,
             ..Default::default()
         };
         let mut eng = SessionEngine::new(empty_session("drm-none"), 100.0, BTreeMap::new());
@@ -2058,7 +2057,7 @@ mod tests {
             &rules,
         );
 
-        // Tick 2 (focus_only partial scan): DRM is None (not read) and PID 2 exited (missing from live_keys)
+        // Tick 2 (only focused apps): DRM is None (not read) and PID 2 exited (missing from live_keys)
         let mut p2 = make_proc("gpuapp", "app:gpu", "GPU App", AppKind::App, 11, 50_000_000);
         p2.drm = None;
         let mut procs2 = HashMap::new();

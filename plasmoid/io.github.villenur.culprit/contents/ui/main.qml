@@ -21,7 +21,7 @@ PlasmoidItem {
     property bool showAllSpikes: false
     property bool showMoreApps: false
     readonly property int filterIdx: cfg.lastView
-    readonly property int sortIdx: cfg.lastSort === Logic.SORT_BATTERY && !Backend.hasBattery ? 0 : cfg.lastSort
+    readonly property int sortIdx: Logic.sortInUse(cfg.lastSort, Backend.hasBattery)
     readonly property var answer: Logic.answer(
         Backend.apps, Backend.rules, Backend.session, Backend.hasBattery, Backend.viewActiveSecs, Backend.isRecording
     )
@@ -449,7 +449,7 @@ PlasmoidItem {
                     Layout.fillWidth: true
                     spacing: K.Units.largeSpacing
 
-                    // --- Monitor session control bar (mirrors Keep awake!) ---
+                    // --- Record: Off, On or Set time ---
                     ColumnLayout {
                         visible: !Backend.viewingHistory
                         Layout.fillWidth: true
@@ -465,7 +465,7 @@ PlasmoidItem {
                                 Layout.preferredHeight: Layout.preferredWidth
                             }
                             C.Label {
-                                text: "Monitor"
+                                text: "Record"
                                 font.weight: Font.DemiBold
                                 Layout.rightMargin: K.Units.smallSpacing
                             }
@@ -846,12 +846,13 @@ PlasmoidItem {
                             }
 
                             C.ComboBox {
-                                model: ["Smart", "CPU time", "CPU %", "GPU %", "RAM", "Wake-ups", "Spikes"]
-                                    .concat(Backend.hasBattery ? ["Battery"] : [])
-                                currentIndex: root.sortIdx
+                                readonly property int inUse: Logic.indexOfValue(model, "sort", root.sortIdx)
+                                textRole: "text"
+                                model: Logic.sortChoices(Backend.hasBattery)
+                                currentIndex: inUse
                                 // The list grows once a battery is found, which would lose the choice.
-                                onModelChanged: currentIndex = Qt.binding(() => root.sortIdx)
-                                onActivated: root.cfg.lastSort = currentIndex
+                                onModelChanged: currentIndex = Qt.binding(() => inUse)
+                                onActivated: index => root.cfg.lastSort = model[index].sort
                                 Layout.preferredWidth: K.Units.gridUnit * 6
                             }
                         }

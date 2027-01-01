@@ -13,7 +13,7 @@ ConfigModel {
         source: "configPopup.qml"
     }
     ConfigCategory {
-        name: "Monitoring & Spikes"
+        name: "Recording & Spikes"
         icon: "speedometer"
         source: "configMonitor.qml"
     }

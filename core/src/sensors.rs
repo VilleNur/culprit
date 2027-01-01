@@ -118,7 +118,7 @@ pub struct SystemSnapshot {
     pub strain: Option<Strain>,
     pub plasma_pid: Option<u32>,
     pub battery: BatteryReading,
-    /// All live process keys observed in /proc during this tick (used to prune exited processes even in focus_only).
+    /// All live process keys observed in /proc during this tick (used to prune exited processes also between full scans).
     pub live_keys: HashSet<ProcKey>,
     pub procs: HashMap<ProcKey, ProcSample>,
 }
