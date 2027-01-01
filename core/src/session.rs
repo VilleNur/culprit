@@ -480,6 +480,7 @@ impl SessionEngine {
             io_read: u64,
             io_write: u64,
             drm_known: bool,
+            gpu_unreadable: bool,
             gfx_secs: f64,
             video_secs: f64,
             gpu_pct_sum: f64,
@@ -600,6 +601,7 @@ impl SessionEngine {
                     io_read: 0,
                     io_write: 0,
                     drm_known: false,
+                    gpu_unreadable: false,
                     gfx_secs: 0.0,
                     video_secs: 0.0,
                     gpu_pct_sum: 0.0,
@@ -628,6 +630,7 @@ impl SessionEngine {
             entry.io_write += io_write;
             if let (Some(g), Some(d)) = (gpu, &cur.drm) {
                 entry.drm_known = true;
+                entry.gpu_unreadable |= d.unreadable;
                 entry.gfx_secs += g.gfx_secs;
                 entry.video_secs += g.video_secs;
                 entry.gpu_pct_sum += g.pct;
@@ -654,7 +657,8 @@ impl SessionEngine {
         }
 
         // Update active segment & detect spikes.
-        let seg = &mut self.session.segments[seg_idx];
+        let (earlier, rest) = self.session.segments.split_at_mut(seg_idx);
+        let seg = &mut rest[0];
         seg.end_ts = now_ts;
         seg.active_secs += dt;
 
@@ -769,12 +773,16 @@ impl SessionEngine {
             seen.last_seen_ts = now_ts;
 
             let app = seg.apps.entry(app_id.clone()).or_insert_with(|| {
-                AppMetrics::new(
+                let mut app = AppMetrics::new(
                     app_id.clone(),
                     t.name.clone(),
                     t.icon.clone(),
                     t.kind.clone(),
-                )
+                );
+                if let Some(before) = earlier.iter().rev().find_map(|s| s.apps.get(&app_id)) {
+                    app.remember_mark(before);
+                }
+                app
             });
             let prior_samples = app.samples;
             let prior_cpu_avg = if app.present_secs > 0.0 {
@@ -807,6 +815,7 @@ impl SessionEngine {
             app.ram_peak_bytes = app.ram_peak_bytes.max(t.rss_bytes);
 
             if t.drm_known {
+                app.gpu_unreadable = t.gpu_unreadable;
                 app.gpu_secs += gpu_secs;
                 app.gpu_sum_pct_secs += gpu_pct_secs;
                 app.gpu_peak_pct = app.gpu_peak_pct.max(gpu_pct);
@@ -843,8 +852,10 @@ impl SessionEngine {
             } else {
                 watch.core_full_secs = 0.0;
             }
-            app.was_always_active = app.always_active();
-            app.active_is_new = app.was_always_active
+            if app.present_secs >= ALWAYS_ACTIVE_MIN_SECS {
+                app.was_always_active = app.always_active();
+            }
+            app.active_is_new = app.always_active()
                 && self
                     .usually_active
                     .as_ref()
@@ -1185,6 +1196,11 @@ pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
         });
     }
     out
+}
+
+/// The same work is a different percentage on another processor.
+pub fn different_computers(base: &Session, targets: &[&Session]) -> bool {
+    targets.iter().any(|t| t.imported != base.imported)
 }
 
 /// Compare a baseline session against one or more target sessions.
@@ -1545,14 +1561,14 @@ pub fn format_report_with_redactions(
             .map(|p| format!(" · ~{p:.0}% battery"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · GPU avg {:.1}% · {:.1} wake-ups/s{bat_s}{}\n",
+            "- {}{tag}: avg {:.1}% CPU ({}) · peak {:.0}% · RAM {} (peak {}) · {} · {:.1} wake-ups/s{bat_s}{}\n",
             scrub(&a.name),
             a.cpu_avg_pct(active),
             fmt_duration(a.cpu_secs),
             a.cpu_peak_pct,
             fmt_bytes(a.ram_avg_bytes()),
             fmt_bytes(a.ram_peak_bytes),
-            a.gpu_avg_pct(active),
+            report_gpu(a, active),
             a.wakeups_per_sec(),
             report_marks(a),
         ));
@@ -1607,6 +1623,16 @@ pub fn told_shortages(
             (resource, st.secs, user)
         })
         .collect()
+}
+
+/// 0% would look measured when the system doesn't let us read the app's graphics use.
+fn report_gpu(a: &AppMetrics, active_secs: f64) -> String {
+    let avg = a.gpu_avg_pct(active_secs);
+    match (a.gpu_unreadable, a.gpu_secs > 0.0) {
+        (true, false) => "GPU not available".into(),
+        (true, true) => format!("GPU avg at least {avg:.1}%"),
+        (false, _) => format!("GPU avg {avg:.1}%"),
+    }
 }
 
 fn report_marks(a: &AppMetrics) -> String {

@@ -939,7 +939,7 @@ mod tests {
         }
 
         // .desktop file with Exec=python3 must NOT index "python3" (bug #14)
-        let tmp = std::env::temp_dir().join("culprit-desk-test");
+        let tmp = std::env::temp_dir().join(format!("culprit-desk-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
         fs::write(
             tmp.join("mytool.desktop"),

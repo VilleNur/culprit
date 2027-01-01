@@ -553,6 +553,13 @@ function indexOfValue(options, key, value) {
     return -1;
 }
 
+// 0% would look measured when the system doesn't let Culprit read the app's graphics use.
+function gpuLine(a) {
+    if (a.gpu_unreadable && !(a.gpu_secs > 0)) return "GPU: not available (reading it needs root)";
+    return "GPU: avg " + (a.gpu_unreadable ? "at least " : "") + (a.gpu_avg_pct || 0).toFixed(2) + "% · peak "
+        + (a.gpu_peak_pct || 0).toFixed(1) + "%";
+}
+
 function appSummaryLine(a, hasBattery) {
     var parts = [];
     var cpu = (a.cpu_avg_pct || 0).toFixed(1);

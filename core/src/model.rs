@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::json::{Value, obj};
+use crate::sensors::WAKEUPS_SECS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppKind {
@@ -116,6 +117,9 @@ pub struct AppMetrics {
     pub gpu_peak_pct: f64,
     pub gpu_last_pct: f64,
     pub gpu_engines: GpuEngines,
+    /// The system hides the graphics use of at least one of the app's processes, so the numbers
+    /// above are too small or missing.
+    pub gpu_unreadable: bool,
     /// Dedicated GPU VRAM (0 on integrated GPUs).
     pub vram_last_bytes: u64,
     pub vram_peak_bytes: u64,
@@ -149,6 +153,8 @@ pub struct AppMetrics {
     pub ram_growth_secs: f64,
     /// It has been called always active, so it takes more rest to lose the mark than to avoid it.
     pub was_always_active: bool,
+    /// It wasn't called always active in an earlier part, so it takes a clear rise to get the mark.
+    pub was_calm: bool,
     /// Always active now, but never in the earlier sessions on this computer.
     pub active_is_new: bool,
 }
@@ -159,8 +165,9 @@ pub const BUSY_SHARE: f64 = 0.01;
 /// tenth of the time or wakes the processor this many times a second.
 pub const ALWAYS_ACTIVE_MIN_SECS: f64 = 60.0;
 /// (share of the time, wake-ups a second) to get the mark, and to keep it. An app right at a single
-/// limit would get and lose it all the time.
+/// limit would get and lose it all the time, or have it in only one of two equal parts.
 const ALWAYS_ACTIVE: (f64, f64) = (0.9, 250.0);
+const NEWLY_ALWAYS_ACTIVE: (f64, f64) = (0.95, 300.0);
 const STILL_ALWAYS_ACTIVE: (f64, f64) = (0.8, 200.0);
 /// A shorter time with a full core is normal when something starts or opens.
 const CORE_FULL_MIN_SECS: f64 = 10.0;
@@ -193,6 +200,7 @@ impl AppMetrics {
             gpu_peak_pct: 0.0,
             gpu_last_pct: 0.0,
             gpu_engines: GpuEngines::default(),
+            gpu_unreadable: false,
             vram_last_bytes: 0,
             vram_peak_bytes: 0,
             gtt_last_bytes: 0,
@@ -216,6 +224,7 @@ impl AppMetrics {
             ram_growth_bytes: 0,
             ram_growth_secs: 0.0,
             was_always_active: false,
+            was_calm: false,
             active_is_new: false,
         }
     }
@@ -254,11 +263,32 @@ impl AppMetrics {
     pub fn always_active(&self) -> bool {
         let (busy, wakeups) = if self.was_always_active {
             STILL_ALWAYS_ACTIVE
+        } else if self.was_calm {
+            NEWLY_ALWAYS_ACTIVE
         } else {
             ALWAYS_ACTIVE
         };
+        // The last wake-ups may not be counted yet. That alone mustn't take the mark away.
+        let uncounted = if self.was_always_active {
+            WAKEUPS_SECS
+        } else {
+            0.0
+        };
+        let counted_secs = self.present_secs - uncounted;
         self.present_secs >= ALWAYS_ACTIVE_MIN_SECS
-            && (self.busy_secs >= self.present_secs * busy || self.wakeups_per_sec() >= wakeups)
+            && (self.busy_secs >= self.present_secs * busy
+                || self.wakeups_total as f64 >= wakeups * counted_secs)
+    }
+
+    /// Go on from an earlier part of the session, so that the same behaviour gets the same mark.
+    pub fn remember_mark(&mut self, before: &Self) {
+        if before.present_secs >= ALWAYS_ACTIVE_MIN_SECS {
+            self.was_always_active = before.always_active();
+            self.was_calm = !self.was_always_active;
+        } else {
+            self.was_always_active = before.was_always_active;
+            self.was_calm = before.was_calm;
+        }
     }
 
     /// How many cores were full at once on average while any was. 0 if none was for long enough.
@@ -297,6 +327,7 @@ impl AppMetrics {
         }
         self.gpu_last_pct = other.gpu_last_pct;
         self.gpu_engines.add(&other.gpu_engines);
+        self.gpu_unreadable = other.gpu_unreadable;
         self.vram_last_bytes = other.vram_last_bytes;
         if other.vram_peak_bytes > self.vram_peak_bytes {
             self.vram_peak_bytes = other.vram_peak_bytes;
@@ -333,6 +364,7 @@ impl AppMetrics {
         self.ram_growth_bytes = other.ram_growth_bytes;
         self.ram_growth_secs = other.ram_growth_secs;
         self.was_always_active |= other.was_always_active;
+        self.was_calm |= other.was_calm;
         self.active_is_new |= other.active_is_new;
     }
 
@@ -474,6 +506,8 @@ impl AppMetrics {
             "active_is_new".into(),
             Value::Bool(self.always_active() && self.active_is_new),
         );
+        map.insert("was_calm".into(), Value::Bool(self.was_calm));
+        map.insert("gpu_unreadable".into(), Value::Bool(self.gpu_unreadable));
         map.insert("wakeups_all_threads".into(), Value::Bool(true));
         if let Some(share) = battery_share_pct {
             map.insert("battery_impact_pct".into(), Value::Num(round1(share)));
@@ -553,6 +587,7 @@ impl AppMetrics {
                 .get("gpu_engines")
                 .map(GpuEngines::from_json)
                 .unwrap_or_default(),
+            gpu_unreadable: flag("gpu_unreadable"),
             vram_last_bytes: v
                 .get("vram_last_bytes")
                 .and_then(Value::as_u64)
@@ -585,6 +620,7 @@ impl AppMetrics {
             ram_growth_bytes: num("ram_growth_bytes") as u64,
             ram_growth_secs: num("ram_growth_secs"),
             was_always_active: flag("always_active"),
+            was_calm: flag("was_calm"),
             active_is_new: flag("active_is_new"),
         })
     }

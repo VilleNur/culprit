@@ -402,6 +402,8 @@ pub fn run_collector(
         let focused_set: HashSet<String> = eff_rules.focused.iter().cloned().collect();
         let snap = reader.snapshot(&focused_set, !do_full, do_full || has_focus);
         let res = engine.ingest(snap, now_ts, dt, do_full, &eff_rules);
+        // A new part needs a starting point for every counter, or its first seconds are missed.
+        reader.read_all_next = res.cut_segment;
 
         if rules.notify_spikes
             && !res.new_spikes.is_empty()
@@ -599,7 +601,14 @@ mod tests {
         // Set until_ts in the past so the collector exits cleanly on the first loop check
         // after clearing ctl/, without sleeping.
         store.send_control("stop", None).unwrap();
-        run_collector(&store, 1, false, false, "fresh".into()).unwrap();
+        // A program that another test starts right now may hold a copy of the lock for a moment.
+        for _ in 0..200 {
+            run_collector(&store, 1, false, false, "fresh".into()).unwrap();
+            if store.load_active().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(store.drain_controls().is_empty());
         let saved = store.load_active().expect("active saved");
         assert_eq!(saved.label, "fresh");

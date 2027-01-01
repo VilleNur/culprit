@@ -167,11 +167,27 @@ mod tests {
     use super::*;
     use crate::model::Rules;
 
-    fn store(name: &str) -> Store {
+    /// A store in a folder of its own, which is removed at the end of the test.
+    struct TestStore(Store, std::path::PathBuf);
+
+    impl std::ops::Deref for TestStore {
+        type Target = Store;
+        fn deref(&self) -> &Store {
+            &self.0
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+
+    fn store(name: &str) -> TestStore {
         let dir =
             std::env::temp_dir().join(format!("culprit-transfer-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        Store::open(dir).unwrap()
+        TestStore(Store::open(dir.clone()).unwrap(), dir)
     }
 
     fn sample(extra: &str) -> Session {

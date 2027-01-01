@@ -4,7 +4,7 @@
 //! - `/proc/<pid>/stat` is the only file read for every process on every tick. It has the processor
 //!   time, the plain memory (RSS) and the number of threads. Threads of the kernel need little else.
 //! - Wake-ups and disk use are totals, so a process that hasn't run is asked every 10 s, and once
-//!   more when the recording ends (`read_all_next`).
+//!   more when a part begins and when the recording ends (`read_all_next`).
 //! - The exact share of memory (PSS, `smaps_rollup`) is slow, so each process gets it on first sight,
 //!   5 s later and then every 60 s (5 s with Focus, 5 min while its RSS stays within 1%). In between
 //!   it is scaled with RSS.
@@ -67,6 +67,8 @@ pub struct DrmClient {
 pub struct DrmUsage {
     /// True when all open files were checked now, false when only the known clients were read.
     pub full_look: bool,
+    /// The system doesn't let us read this process, so the numbers below are unknown, not 0.
+    pub unreadable: bool,
     /// Graphics clients by `<device>/<client id>`.
     pub clients: BTreeMap<String, DrmClient>,
     /// Dedicated VRAM (0 on integrated GPUs).
@@ -150,7 +152,7 @@ const SETTLE_SECS: f64 = 5.0;
 const PSS_SECS: f64 = 60.0;
 const PSS_FOCUS_SECS: f64 = 5.0;
 const DRM_LOOK_SECS: f64 = 30.0;
-const WAKEUPS_SECS: f64 = 10.0;
+pub const WAKEUPS_SECS: f64 = 10.0;
 /// A process keeps its group, except right after its start.
 const CGROUP_SECS: f64 = 30.0;
 /// The exact memory is measured again this seldom while the plain reading stays within 1%.
@@ -200,6 +202,7 @@ struct DrmState {
     timer: SlowTimer,
     /// One open file (its number) per graphics client: (file, client key).
     files: Vec<(String, String)>,
+    unreadable: bool,
 }
 
 pub struct SensorReader {
@@ -276,11 +279,22 @@ impl SensorReader {
             && !SlowTimer::is_due(Some(&st.timer), now, DRM_LOOK_SECS)
             && let Some(usage) = read_known_drm(fdinfo, &st.files)
         {
-            return usage;
+            return DrmUsage {
+                unreadable: st.unreadable,
+                ..usage
+            };
         }
         let timer = SlowTimer::next(old.map(|d| &d.timer), now);
         let (usage, files) = read_proc_drm(fdinfo);
-        self.drm.insert(key, DrmState { timer, files });
+        let unreadable = usage.unreadable;
+        self.drm.insert(
+            key,
+            DrmState {
+                timer,
+                files,
+                unreadable,
+            },
+        );
         usage
     }
 
@@ -891,8 +905,13 @@ pub fn read_proc_drm(fdinfo_dir: &Path) -> (DrmUsage, Vec<(String, String)>) {
         ..Default::default()
     };
     let mut files = Vec::new();
-    let Ok(rd) = fs::read_dir(fdinfo_dir) else {
-        return (out, files);
+    let rd = match fs::read_dir(fdinfo_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // Other errors mean that the process has ended.
+            out.unreadable = e.kind() == std::io::ErrorKind::PermissionDenied;
+            return (out, files);
+        }
     };
     for entry in rd.flatten() {
         let Ok(text) = fs::read_to_string(entry.path()) else {

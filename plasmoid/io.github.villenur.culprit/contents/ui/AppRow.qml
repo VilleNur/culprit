@@ -297,8 +297,7 @@ ColumnLayout {
                         + " · peak " + Logic.fmtBytes(root.app.ram_peak_bytes)
                         + (Logic.fmtDeltaBytes(root.app.ram_delta_bytes) ? (" · change " + Logic.fmtDeltaBytes(root.app.ram_delta_bytes)) : "")
                         + (root.app.ram_growth_bytes > 0 ? (" · growing: +" + Logic.fmtBytes(root.app.ram_growth_bytes) + " in " + Logic.fmtDuration(root.app.ram_growth_secs)) : "")
-                        + "\nGPU: avg " + (root.app.gpu_avg_pct || 0).toFixed(2) + "% · peak "
-                        + (root.app.gpu_peak_pct || 0).toFixed(1) + "%" + gpuMem
+                        + "\n" + Logic.gpuLine(root.app) + (root.app.gpu_unreadable ? "" : gpuMem)
                         + "\nWake-ups: " + Logic.fmtRate(root.app.wakeups_per_sec) + "/s"
                         + " · Disk read / write: "
                         + Logic.fmtBytes(root.app.io_read_bytes) + " / " + Logic.fmtBytes(root.app.io_write_bytes)

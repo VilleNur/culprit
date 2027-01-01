@@ -392,6 +392,14 @@ TestCase {
         compare(Logic.comparedRows(undefined, true, 2).length, 0)
     }
 
+    function test_hidden_graphics_use_is_not_zero() {
+        const a = { gpu_avg_pct: 0.5, gpu_peak_pct: 3, gpu_secs: 2 }
+        compare(Logic.gpuLine(a), "GPU: avg 0.50% · peak 3.0%")
+        compare(Logic.gpuLine(Object.assign({}, a, { gpu_unreadable: true })), "GPU: avg at least 0.50% · peak 3.0%")
+        compare(Logic.gpuLine({ gpu_secs: 0 }), "GPU: avg 0.00% · peak 0.0%")
+        compare(Logic.gpuLine({ gpu_secs: 0, gpu_unreadable: true }), "GPU: not available (reading it needs root)")
+    }
+
     function test_newly_always_active_stands_out() {
         const mark = isNew => Logic.marks({ always_active: true, active_is_new: isNew, wakeups_per_sec: 300 })[0]
         compare(mark(false).text, "Always active")

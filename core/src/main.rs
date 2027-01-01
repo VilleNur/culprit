@@ -21,7 +21,10 @@ use json::{Value, obj};
 use model::{AppMetrics, Rules, Session, compute_battery_shares, round1};
 use opendeck::OpenDeckCatalog;
 use sensors::{SensorReader, SysRoot};
-use session::{compare_sessions_multi, fmt_bytes, fmt_duration, format_report, told_shortages};
+use session::{
+    compare_sessions_multi, different_computers, fmt_bytes, fmt_duration, format_report,
+    told_shortages,
+};
 use storage::{Store, now_unix};
 
 fn main() {
@@ -928,6 +931,12 @@ fn cmd_compare(store: &Store, args: &[String]) -> Result<(), String> {
 
     let names: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
     println!("Baseline {} -> {}", base.id, names.join(", "));
+    let other_computer = different_computers(&base, &target_refs);
+    if other_computer {
+        println!(
+            "From different computers. The same work is a different percentage on another processor."
+        );
+    }
     if let Some(arr) = diff.get("apps").and_then(Value::as_arr) {
         for row in arr.iter().take(15) {
             let name = row.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -950,6 +959,7 @@ fn cmd_compare(store: &Store, args: &[String]) -> Result<(), String> {
             let ch = row
                 .get("cpu_change_pct")
                 .and_then(Value::as_f64)
+                .filter(|_| !other_computer)
                 .map_or(String::new(), |p| format!(" ({p:+.0}%)"));
             println!(
                 "- {name}: CPU {b_cpu:.1}% -> {n_cpu:.1}%{ch} · peak RAM {} -> {}",

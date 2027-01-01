@@ -9,7 +9,7 @@ use crate::json::parse;
 use crate::model::{AppKind, AppMetrics, BatterySummary, Resource, Rules, Segment, Session};
 use crate::opendeck::OpenDeckCatalog;
 use crate::sensors::{SensorReader, SysRoot};
-use crate::session::{SessionEngine, told_shortages};
+use crate::session::{SessionEngine, format_report, told_shortages};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -703,7 +703,7 @@ fn a_process_that_has_not_run_is_asked_seldom_but_nothing_is_lost() {
 
 #[test]
 fn kernel_threads_are_only_asked_for_time_and_wake_ups() {
-    let mut m = Machine::new("kernel");
+    let mut m = Machine::new("kernel-files");
     for i in 0..8u64 {
         let ticks = i * 10;
         m.write(
@@ -787,6 +787,61 @@ fn the_always_active_mark_does_not_flicker_near_its_limit() {
 
     wake(&mut m, &mut total, 0, 60);
     assert!(!active(&m), "{}", m.app("app:waker").wakeups_per_sec());
+}
+
+#[test]
+fn the_same_behaviour_gets_the_same_mark_in_every_part() {
+    // (name, rate in the first part, rate at the start and the rest of the second, marks)
+    for (name, first, peak, rest, marks) in [
+        ("near", 244, 262, 244, [false, false]), // Upkeep on a laptop
+        ("kept", 260, 230, 230, [true, true]),
+        ("risen", 20, 400, 400, [false, true]),
+        ("ended", 400, 20, 20, [true, false]),
+    ] {
+        let mut m = Machine::new(&format!("parts-{name}"));
+        let mut total = 0;
+        wake(&mut m, &mut total, first, 60);
+        // A part too short to judge in between changes nothing.
+        for (rate, ticks) in [(rest, 10), (peak, 40)] {
+            m.engine.cut_segment(m.now as u64, "manual", 1.0);
+            m.reader.read_all_next = true;
+            wake(&mut m, &mut total, rate, ticks);
+        }
+        wake(&mut m, &mut total, rest, 80);
+        let saved = parse(&m.engine.session.to_json().to_json_string()).unwrap();
+        for s in [&m.engine.session, &Session::from_json(&saved).unwrap()] {
+            let got = [0, 2].map(|i: usize| s.segments[i].apps["app:waker"].always_active());
+            assert_eq!(got, marks, "{name}");
+        }
+    }
+}
+
+#[test]
+fn hidden_graphics_use_is_unknown_and_not_zero() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut m = Machine::new("hidden-gpu");
+    for (pid, name) in [(50, "hidden"), (60, "open")] {
+        m.process(pid, name, 1.0, 0.0, 2, 2);
+        m.gpu(pid, 5, pid, 1.0);
+    }
+    let fdinfo = m.dir.join("proc/50/fdinfo");
+    fs::set_permissions(&fdinfo, fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = fs::read_dir(&fdinfo).is_err(); // root may read it all the same
+    m.tick(2.0, true);
+    // Also between the full looks.
+    for _ in 0..5 {
+        m.tick(2.0, true);
+        assert_eq!(m.app("app:hidden").gpu_unreadable, hidden);
+        assert!(!m.app("app:open").gpu_unreadable);
+    }
+    fs::set_permissions(&fdinfo, fs::Permissions::from_mode(0o755)).unwrap();
+    let saved = parse(&m.engine.session.to_json().to_json_string()).unwrap();
+    let s = Session::from_json(&saved).unwrap();
+    assert_eq!(s.merged_apps()["app:hidden"].gpu_unreadable, hidden);
+    let report = format_report(&s, &Rules::default(), None);
+    let line = |name: &str| report.lines().find(|l| l.starts_with(name)).unwrap();
+    assert_eq!(line("- Hidden").contains("GPU not available"), hidden);
+    assert!(line("- Open").contains("GPU avg "), "{report}");
 }
 
 #[test]
