@@ -13,7 +13,7 @@
     "Id": "io.github.villenur.culprit",
     "License": "MIT",
     "Name": "Culprit",
-    "Version": "0.1.0",
+    "Version": "0.1.1",
     "Website": "https://github.com/VilleNur/culprit"
   },
   "X-Plasma-API-Minimum-Version": "6.0"
