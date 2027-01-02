@@ -20,8 +20,9 @@ PlasmoidItem {
     property string expandedAppId: ""
     property string expandedSpikeAppId: ""
     readonly property int spikeViewMode: cfg.lastSpikeView
-    property bool showAllSpikes: false
-    property bool showMoreApps: false
+    // Rows beyond the number in the settings, added by Show more.
+    property int moreSpikes: 0
+    property int moreApps: 0
     readonly property int filterIdx: cfg.lastView
     readonly property int sortIdx: Logic.sortInUse(cfg.lastSort, Backend.hasBattery)
     readonly property var answer: Logic.answer(
@@ -32,18 +33,18 @@ PlasmoidItem {
     property var lastRule: null
     property bool spikesCleared: false
     property bool spikeAttentionActive: false
-    property int lastSeenSpikeCount: 0
+    property double lastSpikeSeen: 0
+    // Of the running session, also while a saved one is shown.
+    readonly property var liveSpikes: Logic.filterSpikes(Backend.liveSpikes, Backend.rules, Backend.liveSession)
 
     readonly property var filteredApps: Logic.filterAndSortApps(
         Backend.apps, Backend.rules, filterIdx, sortIdx, showIgnored, Backend.session
     )
-    readonly property var displayedApps: showMoreApps
-        ? filteredApps.slice(0, Math.max(cfg.maxRows * 4, 60))
-        : filteredApps.slice(0, cfg.maxRows)
+    readonly property var displayedApps: filteredApps.slice(0, cfg.maxRows + moreApps)
     readonly property var visibleSpikes: Logic.filterSpikes(Backend.spikes, Backend.rules, Backend.session)
     readonly property var groupedSpikes: Logic.groupSpikesByApp(visibleSpikes)
     readonly property var displayedSpikeGroups: spikeViewMode === 0
-        ? (showAllSpikes ? groupedSpikes : groupedSpikes.slice(0, cfg.maxSpikeRows))
+        ? groupedSpikes.slice(0, cfg.maxSpikeRows + moreSpikes)
         : []
     readonly property int ignoredCount: Logic.hiddenCount(Backend.apps, Backend.rules, Backend.session)
 
@@ -100,16 +101,17 @@ PlasmoidItem {
         Backend.runRules(Logic.undoCommands(r), r.id)
     }
 
-    onVisibleSpikesChanged: {
-        const count = visibleSpikes.length
-        if (Backend.isRecording && cfg.showSpikeTint && count > lastSeenSpikeCount) {
+    // Only a spike that began later is new: others come back with Undo, or when their app is no longer ignored.
+    onLiveSpikesChanged: {
+        const newest = Logic.newestSpike(liveSpikes)
+        if (Backend.recordingNow && cfg.showSpikeTint && newest > lastSpikeSeen) {
             spikeAttentionActive = true
             attentionTimer.restart()
-        } else if (count === 0) {
+        } else if (newest === 0) {
             spikeAttentionActive = false
             attentionTimer.stop()
         }
-        lastSeenSpikeCount = count
+        lastSpikeSeen = Math.max(lastSpikeSeen, newest)
     }
 
     // Keyed lookup maps + in-place ListModels so 2-second refreshes update data in place
@@ -191,7 +193,7 @@ PlasmoidItem {
 
     // Pulse NeedsAttentionStatus only briefly (6 s) on a new spike so auto-hide panels
     // are never stuck open indefinitely.
-    Plasmoid.status: Backend.isRecording && root.spikeAttentionActive && cfg.showSpikeTint
+    Plasmoid.status: Backend.recordingNow && root.spikeAttentionActive && cfg.showSpikeTint
         ? Core.Types.NeedsAttentionStatus
         : Core.Types.ActiveStatus
     Plasmoid.icon: "utilities-system-monitor-symbolic"
@@ -201,16 +203,17 @@ PlasmoidItem {
     // Hover shows NOTHING by default (hoverMode === 0), and also stays hidden whenever
     // the chosen hover mode has nothing meaningful to show (e.g., no pinned apps and no spikes).
     readonly property string hoverBody: {
-        if (cfg.hoverMode === 0 || !Backend.session) return ""
+        if (cfg.hoverMode === 0 || !Backend.liveSession) return ""
         let lines = []
-        const list = cfg.hoverMode === 1
+        // The apps of a saved session would look like the present ones.
+        const list = Backend.viewingHistory ? [] : cfg.hoverMode === 1
             ? filteredApps.filter(a => a._pinned || a._focused).slice(0, 4)
             : filteredApps.slice(0, 3)
         for (let i = 0; i < list.length; i++) {
             lines.push(list[i].name + ": " + Logic.appSummaryLine(list[i], Backend.hasBattery))
         }
-        if (root.visibleSpikes.length > 0) {
-            const sp = root.visibleSpikes[0]
+        if (root.liveSpikes.length > 0) {
+            const sp = root.liveSpikes[0]
             lines.push("Latest spike: " + sp.app_name + " " + sp.metric.toUpperCase() + " " + Math.round(sp.peak_value) + "%")
         }
         return lines.join("\n")
@@ -295,7 +298,7 @@ PlasmoidItem {
             if (mouse.button !== Qt.MiddleButton) {
                 root.expanded = !root.expanded
             } else if (root.cfg.middleClick === 0) {
-                if (Backend.isRecording) Backend.stop()
+                if (Backend.recordingNow) Backend.stop()
                 else Backend.startOpen()
             } else if (Backend.session) {
                 Backend.requestReport("", Backend.selectedSegments)
@@ -315,15 +318,15 @@ PlasmoidItem {
             CulpritIcon {
                 Layout.preferredWidth: K.Units.iconSizes.smallMedium
                 Layout.preferredHeight: Layout.preferredWidth
-                recording: Backend.isRecording
-                spiked: root.visibleSpikes.length > 0
+                recording: Backend.recordingNow
+                spiked: root.liveSpikes.length > 0
                 showSpikeTint: root.cfg.showSpikeTint
                 showRecDot: root.cfg.showRecDot
             }
 
             C.Label {
-                visible: root.cfg.showTimeInPanel && !root.vertical && Backend.isRecording
-                text: Logic.fmtDuration(Backend.session?.active_secs || 0)
+                visible: root.cfg.showTimeInPanel && !root.vertical && Backend.recordingNow
+                text: Logic.fmtDuration(Backend.liveSession?.active_secs || 0)
                 font.features: ({"tnum": 1})
                 opacity: 0.85
             }
@@ -842,7 +845,7 @@ PlasmoidItem {
                         // Mode 1: Chronological spike timeline
                         Repeater {
                             model: root.spikeViewMode === 1
-                                ? (root.showAllSpikes ? root.visibleSpikes.slice(0, 20) : root.visibleSpikes.slice(0, root.cfg.maxSpikeRows))
+                                ? root.visibleSpikes.slice(0, root.cfg.maxSpikeRows + root.moreSpikes)
                                 : []
                             delegate: RowLayout {
                                 required property var modelData
@@ -872,14 +875,19 @@ PlasmoidItem {
 
                         RowLayout {
                             readonly property int totalItems: root.spikeViewMode === 0 ? root.groupedSpikes.length : root.visibleSpikes.length
+                            readonly property int next: Logic.nextRows(totalItems, root.cfg.maxSpikeRows + root.moreSpikes)
                             visible: totalItems > root.cfg.maxSpikeRows
                             Layout.fillWidth: true
                             Item { Layout.fillWidth: true }
                             C.ToolButton {
-                                text: root.showAllSpikes
-                                    ? "Show fewer"
-                                    : ("Show " + (parent.totalItems - root.cfg.maxSpikeRows) + " more")
-                                onClicked: root.showAllSpikes = !root.showAllSpikes
+                                visible: root.moreSpikes > 0
+                                text: "Show fewer"
+                                onClicked: root.moreSpikes = 0
+                            }
+                            C.ToolButton {
+                                visible: parent.next > 0
+                                text: "Show " + parent.next + " more"
+                                onClicked: root.moreSpikes += parent.next
                             }
                         }
                     }
@@ -905,7 +913,7 @@ PlasmoidItem {
                             C.ComboBox {
                                 model: ["Grouped", "Individual", "Pinned", "Focused", "OpenDeck", "System"]
                                 currentIndex: root.filterIdx
-                                onActivated: { root.cfg.lastView = currentIndex; root.showMoreApps = false }
+                                onActivated: { root.cfg.lastView = currentIndex; root.moreApps = 0 }
                                 implicitWidth: K.Units.gridUnit * 6
                                 implicitHeight: implicitContentHeight + topPadding + bottomPadding
                             }
@@ -953,14 +961,18 @@ PlasmoidItem {
                         }
 
                         RowLayout {
+                            readonly property int next: Logic.nextRows(root.filteredApps.length, root.cfg.maxRows + root.moreApps)
                             visible: root.filteredApps.length > root.cfg.maxRows || root.ignoredCount > 0
                             Layout.fillWidth: true
                             C.ToolButton {
-                                visible: root.filteredApps.length > root.cfg.maxRows
-                                text: root.showMoreApps
-                                    ? "Show fewer"
-                                    : ("+" + (root.filteredApps.length - root.cfg.maxRows) + " quieter apps")
-                                onClicked: root.showMoreApps = !root.showMoreApps
+                                visible: parent.next > 0
+                                text: "+" + parent.next + " quieter apps"
+                                onClicked: root.moreApps += parent.next
+                            }
+                            C.ToolButton {
+                                visible: root.moreApps > 0 && root.filteredApps.length > root.cfg.maxRows
+                                text: "Show fewer"
+                                onClicked: root.moreApps = 0
                             }
                             Item { Layout.fillWidth: true }
                             C.ToolButton {

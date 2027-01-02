@@ -565,7 +565,7 @@ impl SensorReader {
             });
         }
 
-        // Helper: check if a PID descends from an `opendeck` process (bug #20).
+        // Helper: check if a PID descends from an `opendeck` process.
         let is_descendant_of_opendeck = |start_ppid: u32| -> bool {
             let mut cur = start_ppid;
             for _ in 0..6 {
@@ -1140,7 +1140,7 @@ mod tests {
         fs::create_dir_all(proc.join("1234/fdinfo")).unwrap();
         fs::create_dir_all(proc.join("1234/task/1234")).unwrap();
         fs::create_dir_all(proc.join("1234/task/1235")).unwrap();
-        // Steam/Proton scope with python3 launcher + services.exe + real SpaceGame.exe (bug #14)
+        // Steam/Proton scope with python3 launcher + services.exe + real SpaceGame.exe
         fs::create_dir_all(proc.join("2001")).unwrap();
         fs::create_dir_all(proc.join("2002")).unwrap();
         fs::create_dir_all(proc.join("2003")).unwrap();
@@ -1231,10 +1231,10 @@ mod tests {
         let p = snap.procs.get(&(1234, 5000)).expect("proc present");
         assert_eq!(p.app.id, "app:notesapp");
         assert_eq!(p.cpu_ticks, 50);
-        // Focused app sums context switches across ALL threads (125 + 310 = 435) (bug #12)
+        // Focused app sums context switches across ALL threads (125 + 310 = 435)
         assert_eq!(p.wakeups, Some(435));
 
-        // Steam/Proton scope picks SpaceGame, NOT python3 or services.exe (bug #14)
+        // Steam/Proton scope picks SpaceGame, NOT python3 or services.exe
         let game_p = snap.procs.get(&(2003, 5102)).expect("game proc");
         assert_eq!(game_p.app.id, "app:spacegame");
         let py_p = snap.procs.get(&(2001, 5100)).expect("proton python");

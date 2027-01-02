@@ -258,6 +258,19 @@ TestCase {
         compare(Logic.ruleMessage(null), "")
     }
 
+    function test_show_more_tells_how_many_it_adds() {
+        compare(Logic.nextRows(90, 12), 50)
+        compare(Logic.nextRows(90, 62), 28)
+        compare(Logic.nextRows(90, 90), 0)
+        compare(Logic.nextRows(3, 12), 0)
+    }
+
+    function test_the_newest_spike_is_not_the_most_spikes() {
+        compare(Logic.newestSpike([{ ts: 5 }, { ts: 9 }, { ts: 7 }]), 9)
+        compare(Logic.newestSpike([]), 0)
+        compare(Logic.newestSpike(null), 0)
+    }
+
     function test_trends_are_one_line_per_app() {
         const run = (id, ts, cpu, ram) => ({ app_id: "app:" + id, app_name: id, ts: ts, session_label: "", cpu_secs_per_hour: cpu, ram_peak_bytes: ram * 1024 * 1024, wakeups_per_sec: 3 })
         const lines = Logic.trendLines([

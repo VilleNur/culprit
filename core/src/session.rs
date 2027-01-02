@@ -1153,7 +1153,7 @@ impl SessionEngine {
     }
 }
 
-/// Build compact trend points for pinned/focused apps when a session ends.
+/// Build compact trend points for pinned/focused apps when a session ends. A pinned System row is one line, as in the pop-up.
 pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
     if !rules.track_trends {
         return Vec::new();
@@ -1166,20 +1166,20 @@ pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
     let battery = session.merged_battery();
     let avg_watts = battery.avg_watts();
     let mut out = Vec::new();
+    let mut system: Option<TrendPoint> = None;
     for (id, app) in &merged {
         if rules.ignored.contains(id)
             || (app.kind == AppKind::System && rules.ignored.contains("group:system"))
         {
             continue;
         }
-        let tracked = rules.pinned.contains(id)
-            || rules.focused.contains(id)
-            || (app.kind == AppKind::System && rules.pinned.contains("group:system"));
-        if !tracked {
+        let in_system = app.kind == AppKind::System && rules.pinned.contains("group:system");
+        let tracked = rules.pinned.contains(id) || rules.focused.contains(id);
+        if !tracked && !in_system {
             continue;
         }
         let cpu_per_hr = app.cpu_secs * (3600.0 / active);
-        out.push(TrendPoint {
+        let point = TrendPoint {
             ts: session.end_ts.max(session.start_ts),
             session_id: session.id.clone(),
             session_label: session.label.clone(),
@@ -1193,8 +1193,31 @@ pub fn build_trend_points(session: &Session, rules: &Rules) -> Vec<TrendPoint> {
             wakeups_per_sec: app.wakeups_per_sec(),
             spikes: app.spike_count,
             battery_avg_watts: avg_watts,
-        });
+        };
+        if in_system {
+            let sum = system.get_or_insert_with(|| TrendPoint {
+                app_id: "group:system".into(),
+                app_name: "System".into(),
+                cpu_avg_pct: 0.0,
+                cpu_secs_per_hour: 0.0,
+                gpu_avg_pct: 0.0,
+                ram_peak_bytes: 0,
+                wakeups_per_sec: 0.0,
+                spikes: 0,
+                ..point.clone()
+            });
+            sum.cpu_avg_pct = (sum.cpu_avg_pct + point.cpu_avg_pct).min(100.0);
+            sum.cpu_secs_per_hour += point.cpu_secs_per_hour;
+            sum.gpu_avg_pct = (sum.gpu_avg_pct + point.gpu_avg_pct).min(100.0);
+            sum.ram_peak_bytes += point.ram_peak_bytes;
+            sum.wakeups_per_sec += point.wakeups_per_sec;
+            sum.spikes += point.spikes;
+        }
+        if tracked {
+            out.push(point);
+        }
     }
+    out.extend(system);
     out
 }
 
@@ -2437,7 +2460,7 @@ mod tests {
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0].cpu_secs_per_hour, 10.0);
 
-        // Pinning group:system includes system services in trends; ignoring group:system excludes them.
+        // A pinned System is one line in trends, and a service pinned by itself has its own; ignoring System leaves out both.
         let mut sys = AppMetrics::new(
             "sys:indexer".into(),
             "Indexer".into(),
@@ -2447,13 +2470,28 @@ mod tests {
         sys.samples = 100;
         sys.present_secs = 3600.0;
         sys.cpu_secs = 15.0;
+        let mut audio = sys.clone();
+        audio.id = "sys:audio".into();
+        audio.name = "Audio".into();
+        audio.cpu_secs = 5.0;
         s2.segments[0].apps.insert(sys.id.clone(), sys);
+        s2.segments[0].apps.insert(audio.id.clone(), audio);
 
         let mut pin_sys = Rules::default();
         pin_sys.pinned.insert("group:system".into());
         let sys_pts = build_trend_points(&s2, &pin_sys);
         assert_eq!(sys_pts.len(), 1);
-        assert_eq!(sys_pts[0].app_id, "sys:indexer");
+        assert_eq!(
+            (sys_pts[0].app_id.as_str(), sys_pts[0].app_name.as_str()),
+            ("group:system", "System")
+        );
+        assert_eq!(sys_pts[0].cpu_secs_per_hour, 20.0);
+        pin_sys.pinned.insert("sys:audio".into());
+        let ids: Vec<_> = build_trend_points(&s2, &pin_sys)
+            .into_iter()
+            .map(|p| p.app_id)
+            .collect();
+        assert_eq!(ids, ["sys:audio", "group:system"]);
 
         let mut ign_sys = Rules::default();
         ign_sys.pinned.insert("sys:indexer".into());

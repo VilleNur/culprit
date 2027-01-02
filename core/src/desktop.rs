@@ -117,7 +117,7 @@ fn parse_desktop(path: &Path, text: &str) -> Option<(Vec<String>, DesktopEntry)>
         keys.push(wm.to_lowercase());
     }
     if let Some(ex) = exec {
-        // Skip leading `env FOO=bar` wrappers and never index generic interpreters (bug #14).
+        // Skip leading `env FOO=bar` wrappers and never index generic interpreters.
         for tok in ex.split_whitespace() {
             let clean = tok.trim_matches('"').trim_matches('\'');
             if clean == "env" || clean.contains('=') {
@@ -343,7 +343,7 @@ pub fn is_generic_interpreter(bin: &str) -> bool {
     ) || bin.starts_with("python3.")
 }
 
-/// Extract a real Windows game `.exe` stem from a Proton/Wine cmdline, skipping OS helper exes (bug #14).
+/// Extract a real Windows game `.exe` stem from a Proton/Wine cmdline, skipping OS helper exes.
 pub fn extract_wine_exe(cmdline: &[String]) -> Option<String> {
     for arg in cmdline {
         if arg.to_lowercase().ends_with(".exe") {
@@ -938,7 +938,7 @@ mod tests {
             assert_eq!(extract_wine_exe(&args), None, "{helper}");
         }
 
-        // .desktop file with Exec=python3 must NOT index "python3" (bug #14)
+        // .desktop file with Exec=python3 must NOT index "python3"
         let tmp = std::env::temp_dir().join(format!("culprit-desk-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
         fs::write(

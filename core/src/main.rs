@@ -147,7 +147,7 @@ fn cmd_status(store: &Store, args: &[String]) -> Result<(), String> {
             running_pid,
             has_battery,
             seg_indices.as_deref(),
-            session_override.is_some(),
+            session_override.map(|_| active.as_ref()),
             store,
         );
         println!("{}", out.to_json_string());
@@ -163,13 +163,55 @@ fn cmd_status(store: &Store, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn session_json(s: &Session) -> Value {
+    obj([
+        ("id", Value::Str(s.id.clone())),
+        ("label", Value::Str(s.label.clone())),
+        ("keep", Value::Bool(s.keep)),
+        ("state", Value::Str(s.state.clone())),
+        ("persistent", Value::Bool(s.persistent)),
+        ("inhibit_sleep", Value::Bool(s.inhibit_sleep)),
+        ("start_ts", Value::Num(s.start_ts as f64)),
+        ("end_ts", Value::Num(s.end_ts as f64)),
+        ("until_ts", Value::Num(s.until_ts as f64)),
+        ("cpu_threads", Value::Num(f64::from(s.cpu_threads))),
+        (
+            "session_focused",
+            Value::Arr(s.session_focused.iter().cloned().map(Value::Str).collect()),
+        ),
+        (
+            "session_ignored",
+            Value::Arr(s.session_ignored.iter().cloned().map(Value::Str).collect()),
+        ),
+        ("active_secs", Value::Num(round1(s.active_secs()))),
+        ("segment_count", Value::Num(s.segments.len() as f64)),
+    ])
+}
+
+/// The running or latest session while a saved one is shown. The panel icon must not follow the saved one.
+fn live_json(s: &Session, rules: &Rules) -> Value {
+    let rules = rules.with_session(s);
+    let spikes = s.all_spikes();
+    let shown = spikes.iter().rev().filter(|sp| !spike_ignored(sp, &rules));
+    obj([
+        ("session", session_json(s)),
+        ("spikes", Value::Arr(shown.map(|sp| sp.to_json()).collect())),
+    ])
+}
+
+fn spike_ignored(sp: &model::SpikeEvent, rules: &Rules) -> bool {
+    rules.ignored.contains(&sp.app_id)
+        || (sp.app_kind == model::AppKind::System && rules.ignored.contains("group:system"))
+}
+
 fn build_status_json(
     session: Option<&Session>,
     rules: &Rules,
     running_pid: Option<u32>,
     has_battery: bool,
     seg_indices: Option<&[usize]>,
-    viewing_history: bool,
+    // While a saved session is shown: the running or latest one, if any.
+    behind: Option<Option<&Session>>,
     store: &Store,
 ) -> Value {
     let mut sess_val = Value::Null;
@@ -184,11 +226,7 @@ fn build_status_json(
 
     if let Some(s) = session {
         let eff_rules = rules.with_session(s);
-        let ignore_sys = eff_rules.ignored.contains("group:system");
-        let is_spike_visible = |sp: &model::SpikeEvent| -> bool {
-            !eff_rules.ignored.contains(&sp.app_id)
-                && !(ignore_sys && sp.app_kind == model::AppKind::System)
-        };
+        let is_spike_visible = |sp: &model::SpikeEvent| !spike_ignored(sp, &eff_rules);
         let segs_meta: Vec<Value> = s
             .segments
             .iter()
@@ -268,33 +306,18 @@ fn build_status_json(
                 .collect(),
         );
 
-        sess_val = obj([
-            ("id", Value::Str(s.id.clone())),
-            ("label", Value::Str(s.label.clone())),
-            ("keep", Value::Bool(s.keep)),
-            ("state", Value::Str(s.state.clone())),
-            ("persistent", Value::Bool(s.persistent)),
-            ("inhibit_sleep", Value::Bool(s.inhibit_sleep)),
-            ("start_ts", Value::Num(s.start_ts as f64)),
-            ("end_ts", Value::Num(s.end_ts as f64)),
-            ("until_ts", Value::Num(s.until_ts as f64)),
-            ("cpu_threads", Value::Num(f64::from(s.cpu_threads))),
-            (
-                "session_focused",
-                Value::Arr(s.session_focused.iter().cloned().map(Value::Str).collect()),
-            ),
-            (
-                "session_ignored",
-                Value::Arr(s.session_ignored.iter().cloned().map(Value::Str).collect()),
-            ),
-            ("active_secs", Value::Num(round1(s.active_secs()))),
-            ("segment_count", Value::Num(s.segments.len() as f64)),
-        ]);
+        sess_val = session_json(s);
     }
 
     obj([
         ("running", Value::Bool(running_pid.is_some())),
-        ("viewing_history", Value::Bool(viewing_history)),
+        ("viewing_history", Value::Bool(behind.is_some())),
+        (
+            "live",
+            behind
+                .flatten()
+                .map_or(Value::Null, |s| live_json(s, rules)),
+        ),
         (
             "pid",
             running_pid.map_or(Value::Null, |p| Value::Num(p as f64)),
@@ -1111,6 +1134,44 @@ mod tests {
         assert!(!is_unit_exists_error(
             "Failed to connect to bus: No medium found"
         ));
+    }
+
+    #[test]
+    fn the_running_session_is_told_behind_a_saved_one() {
+        let dir = env::temp_dir().join(format!("culprit-live-{}", std::process::id()));
+        let store = Store::open(dir.clone()).unwrap();
+        let session = |id: &str, state: &str, app: &str| {
+            let text = format!(
+                r#"{{"id":"{id}","state":"{state}","until_ts":500,"segments":[{{"index":0,"active_secs":90,"apps":[],
+                "spikes":[{{"ts":7,"app_id":"{app}","app_name":"A","app_kind":"app","metric":"cpu","kind":"heavy","peak_value":50}}]}}]}}"#
+            );
+            Session::from_json(&json::parse(&text).unwrap()).unwrap()
+        };
+        let (saved, running) = (
+            session("old", "stopped", "app:old"),
+            session("new", "recording", "app:new"),
+        );
+        let mut rules = Rules::default();
+        let status = |shown, rules: &Rules, behind| {
+            build_status_json(Some(shown), rules, Some(1), false, None, behind, &store)
+        };
+        let v = status(&saved, &rules, Some(Some(&running)));
+        let live = v.get("live").unwrap();
+        let now = live.get("session").unwrap();
+        assert_eq!(now.get("state").and_then(Value::as_str), Some("recording"));
+        assert_eq!(now.get("until_ts").and_then(Value::as_f64), Some(500.0));
+        assert_eq!(now.get("active_secs").and_then(Value::as_f64), Some(90.0));
+        let spikes = |v: &Value| v.get("spikes").and_then(Value::as_arr).unwrap().len();
+        assert_eq!(spikes(live), 1);
+        rules.ignored.insert("app:new".into());
+        let v = status(&saved, &rules, Some(Some(&running)));
+        assert_eq!(spikes(v.get("live").unwrap()), 0);
+        // Nothing to tell apart when the running one itself is shown, or there is none.
+        for behind in [None, Some(None)] {
+            let v = status(&running, &rules, behind);
+            assert!(matches!(v.get("live"), Some(Value::Null)));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

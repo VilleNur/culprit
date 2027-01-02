@@ -152,7 +152,7 @@ impl Store {
         flock_file(&self.collector_lock_path(), true)
     }
 
-    /// Atomically read-modify-write rules.json under an exclusive file lock (bug #10).
+    /// Atomically read-modify-write rules.json under an exclusive file lock.
     pub fn update_rules<F>(&self, f: F) -> Result<Rules, String>
     where
         F: FnOnce(&mut Rules) -> Result<(), String>,
@@ -180,7 +180,7 @@ impl Store {
         now_unix().saturating_sub(ts) <= within_secs
     }
 
-    /// Fast count of saved session files without parsing JSON (bug #19).
+    /// Fast count of saved session files without parsing JSON.
     pub fn count_history(&self) -> usize {
         let Ok(rd) = fs::read_dir(self.sessions_dir()) else {
             return 0;
@@ -682,14 +682,14 @@ mod tests {
         assert!(after_prune.contains_key("app:fresh"));
         assert!(!after_prune.contains_key("app:removed"));
 
-        // Exclusive collector lock prevents a second collector (bug #9)
+        // Exclusive collector lock prevents a second collector
         let lock1 = store.try_lock_collector().unwrap();
         assert!(lock1.is_some());
         assert!(store.try_lock_collector().unwrap().is_none());
         drop(lock1);
         assert!(store.try_lock_collector().unwrap().is_some());
 
-        // Locked rules read-change-write (bug #10)
+        // Locked rules read-change-write
         store
             .update_rules(|r| {
                 r.pinned.insert("app:alpha".into());
@@ -698,7 +698,7 @@ mod tests {
             .unwrap();
         assert!(store.load_rules().pinned.contains("app:alpha"));
 
-        // Fast history file count without parsing (bug #19)
+        // Fast history file count without parsing
         assert_eq!(store.count_history(), 3);
 
         let _ = fs::remove_dir_all(&tmp);

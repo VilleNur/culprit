@@ -926,7 +926,7 @@ pub struct Segment {
     pub start_ts: u64,
     pub end_ts: u64,
     pub active_secs: f64,
-    pub cut_reason: String, // "start" | "sleep" | "pause" | "plasma_exit" | "manual"
+    pub cut_reason: String, // "start" | "sleep" | "plasma_exit"
     pub battery: BatterySummary,
     pub apps: BTreeMap<String, AppMetrics>,
     pub spikes: Vec<SpikeEvent>,
@@ -1071,7 +1071,7 @@ pub struct Session {
     pub id: String,
     pub label: String,
     pub keep: bool,
-    pub state: String, // "recording" | "paused" | "stopped"
+    pub state: String, // "recording" | "stopped"
     pub persistent: bool,
     pub inhibit_sleep: bool,
     pub start_ts: u64,
@@ -1457,7 +1457,6 @@ pub struct Rules {
     pub persistent: bool,
     /// Strictly sleep-safe by default; only blocks sleep if explicitly enabled.
     pub inhibit_sleep: bool,
-    /// Auto-prune unkept history sessions older than N days (0 = never prune).
     /// Days to keep sessions with something unusual, and the quiet ones. 0 = always.
     pub retention_days: u64,
     pub quiet_days: u64,

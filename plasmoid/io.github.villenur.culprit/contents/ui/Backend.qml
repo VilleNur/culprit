@@ -8,7 +8,6 @@ QtObject {
     id: backend
 
     readonly property string bin: "culprit"
-    property bool loaded: false
     property bool running: false
     property bool hasBattery: false
     property string error: ""
@@ -39,14 +38,16 @@ QtObject {
     property var history: []
     property var trends: []
     property var comparison: null
-    property string lastReport: ""
     property int activeViews: 0
     property int instances: 0
     property int seq: 0
 
     readonly property bool viewingHistory: viewedSessionId.length > 0
     readonly property bool isRecording: !viewingHistory && !!session && session.state === "recording" && running
-    readonly property bool hasSpikes: Logic.filterSpikes(spikes, rules, session).length > 0
+    // The running or latest session and its spikes, also while a saved one is shown: the panel follows these.
+    property var liveSession: null
+    property var liveSpikes: []
+    readonly property bool recordingNow: running && liveSession?.state === "recording"
 
     property P5.DataSource exec: P5.DataSource {
         engine: "executable"
@@ -66,6 +67,9 @@ QtObject {
                     backend.running = !!s.running
                     backend.hasBattery = !!s.has_battery
                     backend.session = s.session || null
+                    const live = s.viewing_history ? s.live : s
+                    backend.liveSession = live?.session || null
+                    backend.liveSpikes = live?.spikes || []
                     backend.segments = s.segments || []
                     backend.battery = s.battery || null
                     backend.apps = s.apps || []
@@ -75,7 +79,6 @@ QtObject {
                     backend.historyCount = s.history_count || 0
                     backend.storageBytes = s.storage_bytes || 0
                     backend.viewActiveSecs = s.view_active_secs || 0
-                    backend.loaded = true
                 } catch (e) {
                     backend.error = "Could not read Culprit's status"
                 }
@@ -91,8 +94,7 @@ QtObject {
                     backend.showActionError(err || "The report could not be made.")
                     return
                 }
-                backend.lastReport = data.stdout
-                backend.reportReady(backend.lastReport)
+                backend.reportReady(data.stdout)
             } else if (source.indexOf("#export:") >= 0) {
                 if (exitCode !== 0) backend.showActionError(err)
                 else backend.showActionNotice("Exported. Copy the file to the other computer and import it in History there.")
@@ -126,7 +128,7 @@ QtObject {
     }
 
     property Timer refreshSoon: Timer {
-        interval: 300 // the collector looks for new commands every 0.2 s
+        interval: 300 // the recorder needs a moment to read the command
         repeat: false
         onTriggered: {
             backend.refresh()

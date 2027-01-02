@@ -1,6 +1,5 @@
 .pragma library
 
-var MINUTE = 60000;
 
 function fmtDuration(secs) {
     var s = Math.max(0, Math.round(secs || 0));
@@ -86,9 +85,7 @@ function cutLabel(reason) {
     switch (reason) {
         case "start": return "Started";
         case "sleep": return "After sleep";
-        case "pause": return "After pause";
         case "plasma_exit": return "After Plasma restart";
-        case "manual": return "Manual split";
         default: return reason || "Split";
     }
 }
@@ -96,9 +93,7 @@ function cutLabel(reason) {
 function cutShort(reason) {
     switch (reason) {
         case "sleep": return "Sleep";
-        case "pause": return "Pause";
         case "plasma_exit": return "Plasma";
-        case "manual": return "Split";
         default: return "Start";
     }
 }
@@ -601,6 +596,14 @@ function filterSpikes(spikes, rules, session) {
         if (hideSystem && sp.app_kind === "system") return false;
         return !ruleState(sp.app_id, rules, session).ignored;
     });
+}
+
+// How many more rows a click shows. A hundred new rows would stop the panel for over a second.
+function nextRows(total, shown) { return Math.max(0, Math.min(50, total - shown)); }
+
+// When the latest spike began, 0 without any.
+function newestSpike(spikes) {
+    return (spikes || []).reduce(function(t, sp) { return Math.max(t, sp.ts || 0); }, 0);
 }
 
 // Group spike events by app/plugin and sort worst culprits first.

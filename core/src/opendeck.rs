@@ -251,7 +251,7 @@ mod tests {
             Some("dev.deckplugins.weather")
         );
 
-        // An unrelated editor with `.sdPlugin` in cwd or args must NOT match as the plugin (bug #20).
+        // An unrelated editor with `.sdPlugin` in cwd or args must NOT match as the plugin.
         let editor = Path::new("/usr/bin/vim");
         let arg = pdir.join("manifest.json").to_string_lossy().to_string();
         assert!(
